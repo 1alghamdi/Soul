@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Soul</title>
+<style>
+/* Neutral gray room, like a photo lab, so image colors read true. Grease-pencil yellow marks choices. */
+:root{--room:#2b2c2e;--panel:#353639;--well:#232426;--line:#4a4b4f;--text:#f1f0ec;--dim:#b4b3ae;--mark:#ffcf33;--ink:#1d1b12;--bad:#ff9d8a;--ok:#9fd8a4}
+*{box-sizing:border-box;margin:0}
+body{background:var(--room);color:var(--text);font:15.5px/1.55 "Segoe UI",Tahoma,sans-serif;min-height:100vh}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--line);background:transparent;border-radius:6px;padding:7px 14px;min-height:40px}
+button:hover{border-color:var(--dim)}button:disabled{opacity:.45;cursor:not-allowed}
+:focus-visible{outline:2px solid var(--mark);outline-offset:2px}
+.go{background:var(--mark);color:var(--ink);border-color:var(--mark);font-weight:700}.go:hover{background:#ffdc66;border-color:#ffdc66}
+.danger{color:var(--bad)}
+header{display:flex;align-items:center;gap:26px;padding:12px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+h1{font-size:26px;font-weight:800;line-height:1.2}
+nav{display:flex;gap:4px;flex:1}nav button{border:0;border-radius:0;border-bottom:3px solid transparent;color:var(--dim)}
+nav button[aria-current=page]{color:var(--text);border-color:var(--mark);font-weight:700}
+#engine{color:var(--dim);font-size:14px}.on b{color:var(--ok)}.off b{color:var(--bad)}
+main{padding:24px;max-width:1500px;margin:auto}
+h2{font-size:20px;line-height:1.35;margin-bottom:12px}
+label,.label{display:block;font-size:14px;color:var(--dim);margin:0 0 5px}
+input[type=text],input[type=number],textarea,select{width:100%;background:var(--well);border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-height:40px}
+textarea{resize:vertical;min-height:120px}
+.field{margin-bottom:16px}.hint{font-size:13.5px;color:var(--dim);margin-top:5px}
+.check{display:flex;gap:9px;align-items:center;color:var(--text);font-size:15px;min-height:32px;cursor:pointer}.check input{width:18px;height:18px;accent-color:var(--mark)}
+.studio{display:grid;grid-template-columns:400px minmax(0,1fr);gap:28px;align-items:start}
+.controls{background:var(--panel);border-radius:10px;padding:20px}
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.mode{text-align:start;padding:9px 12px}.mode b,.mode small{display:block}.mode small{color:var(--dim);font-size:13px}
+.mode[aria-pressed=true]{border-color:var(--mark);box-shadow:inset 0 0 0 1px var(--mark)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>.field{flex:1;min-width:90px}
+.strip{display:flex;gap:8px;overflow-x:auto;padding:3px}
+.face{flex:0 0 84px;padding:0;border:2px solid transparent;border-radius:8px;overflow:hidden;background:var(--well)}
+.face img,.face .blank{width:100%;aspect-ratio:1;object-fit:cover;object-position:top;display:grid;place-items:center;color:var(--dim);font-size:26px}
+.face span{display:block;font-size:13px;padding:4px 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.face[aria-pressed=true]{border-color:var(--mark)}
+.traits{display:grid;grid-template-columns:1fr 1fr;gap:10px}.traits .wide{grid-column:1/-1}
+details{border-top:1px solid var(--line);padding:10px 0;margin-bottom:6px}summary{cursor:pointer;margin-bottom:8px}
+.job{background:var(--panel);border-radius:8px;padding:12px 14px;margin-bottom:12px;display:flex;gap:14px;align-items:center}
+.job img{width:74px;height:74px;object-fit:contain;background:var(--well);border-radius:4px}.job>div{flex:1;min-width:0}.job p{overflow-wrap:anywhere}
+progress{width:100%;height:7px;accent-color:var(--mark);display:block;margin:6px 0}.error{color:var(--bad)}
+.sheet{columns:4 230px;column-gap:10px}.shot{break-inside:avoid;margin-bottom:10px;position:relative;background:var(--well)}
+.shot button{display:block;border:0;padding:0;width:100%;border-radius:0}.shot img{width:100%;display:block}
+.shot.star::after{content:"★";position:absolute;top:6px;left:9px;color:var(--mark);font-size:22px;text-shadow:0 1px 4px #000}
+.bar{display:flex;gap:12px;align-items:center;margin-bottom:14px;flex-wrap:wrap}.bar h2{margin:0;flex:1}.bar select{width:auto}
+.empty{border:1px dashed var(--line);border-radius:10px;padding:44px 24px;text-align:center;color:var(--dim)}.empty button{margin-top:14px}
+.people{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:16px}
+.person{background:var(--panel);border-radius:10px;padding:16px;display:grid;grid-template-columns:96px 1fr;gap:14px;align-content:start}
+.person>img,.person>.blank{width:96px;height:128px;object-fit:cover;border-radius:6px;background:var(--well);display:grid;place-items:center;font-size:30px;color:var(--dim)}
+.person p{color:var(--dim);font-size:14.5px}.person .row{grid-column:1/-1}
+.setup{display:grid;gap:30px;max-width:820px}table{width:100%;border-collapse:collapse}td,th{padding:11px 10px;border-bottom:1px solid var(--line);text-align:start}th{color:var(--dim);font-weight:500;font-size:14px}
+dialog{margin:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:22px;max-width:min(1100px,94vw);max-height:94vh}
+dialog::backdrop{background:rgba(15,15,16,.8)}
+#view{width:1100px}.viewer{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:20px}.viewer img{width:100%;max-height:82vh;object-fit:contain;background:var(--well)}
+.acts{display:grid;gap:8px;align-content:start}#edit{width:640px}
+#toast{position:fixed;bottom:22px;left:22px;background:var(--text);color:#222;padding:11px 18px;border-radius:8px;max-width:min(460px,90vw);opacity:0;pointer-events:none;transition:opacity .2s;z-index:9}#toast.show{opacity:1}
+[hidden]{display:none!important}
+@media(max-width:900px){.studio,.viewer{grid-template-columns:minmax(0,1fr)}main{padding:16px}header{padding:10px 16px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><h1>Soul</h1>
+  <nav aria-label="Sections"><button data-tab="studio">Create</button><button data-tab="people">Characters</button><button data-tab="setup">Setup</button></nav>
+  <div id="engine" role="status">Connecting to the engine…</div></header>
+<main>
+  <section id="studio" class="studio">
+    <div class="controls">
+      <div class="field"><span class="label">Character</span><div class="strip" id="faces"></div></div>
+      <div id="charbox" hidden>
+        <label class="check"><input type="checkbox" id="lock"> Lock character</label>
+        <p class="hint" id="lockhint" style="margin:0 0 12px"></p>
+        <details id="tweak"><summary>Details for this image</summary><div class="traits" id="tfields"></div></details>
+      </div>
+      <div class="field"><label for="prompt">Prompt</label><textarea id="prompt" dir="auto" placeholder="Training in an old boxing gym, gray hoodie, early morning light"></textarea>
+        <label class="check"><input type="checkbox" id="split"> Each line is a separate scene</label></div>
+      <div class="field"><span class="label">Mode</span><div class="modes" id="modes"></div></div>
+      <div class="row">
+        <div class="field"><label for="look">Look</label><select id="look"><option value="photo">Real photo</option><option value="studio">Studio portrait</option><option value="cinematic">Cinematic</option><option value="game">Game render</option><option value="illustration">Illustration</option><option value="none">Prompt only</option></select></div>
+        </div>
+      <div class="row">
+        <div class="field"><label for="camera">Camera</label><select id="camera"></select></div>
+        <div class="field"><label for="light">Lighting</label><select id="light"></select></div>
+      </div>
+      <div class="row">
+        <div class="field"><label for="aspect">Shape</label><select id="aspect"><option>3:4</option><option>1:1</option><option>4:3</option><option>2:3</option><option>9:16</option><option>16:9</option></select></div>
+        <div class="field"><label for="count">Images</label><input id="count" type="number" min="1" max="8" value="2"></div>
+      </div>
+      <button class="go" id="run" style="width:100%"></button><p class="hint" id="need"></p>
+    </div>
+    <div><div id="jobs" aria-live="polite"></div>
+      <div class="bar"><h2>Images</h2><select id="filter" aria-label="Filter images"></select><button id="folder">Open folder</button></div>
+      <div id="gallery"></div></div>
+  </section>
+  <section id="people" hidden><div class="bar"><h2>Characters</h2><button class="go" id="newp">New character</button></div><div id="plist" class="people"></div></section>
+  <section id="setup" class="setup" hidden>
+    <div><h2>This computer</h2><form id="specs"><div class="row">
+      <div class="field" style="flex:3"><label for="gpu">Graphics card</label><input type="text" id="gpu" maxlength="80"></div>
+      <div class="field"><label for="vram">VRAM (GB)</label><input type="number" id="vram" min="0" max="512"></div>
+      <div class="field"><label for="ram">RAM (GB)</label><input type="number" id="ram" min="0" max="4096"></div></div>
+      <div class="row"><button class="go">Save specs</button><button type="button" id="detect">Detect again</button></div></form>
+      <p class="hint error" id="warn"></p>
+      <table style="margin-top:14px"><thead><tr><th>Mode</th><th>Output size</th><th>Steps</th><th>Time per image</th></tr></thead><tbody id="plan"></tbody></table></div>
+    <div><h2>Models</h2><table><tbody id="mlist"></tbody></table>
+      <p class="hint">The first image takes longer: the engine downloads a few helper files and loads the model.</p></div>
+  </section>
+</main>
+<dialog id="view"><div class="viewer"><img id="vimg" alt=""><div class="acts"><p id="vtext" dir="auto" style="overflow-wrap:anywhere;max-height:200px;overflow:auto"></p><p class="hint" id="vmeta"></p><div id="vacts" class="acts"></div></div></div></dialog>
+<dialog id="edit"><form id="eform"><h2 id="etitle"></h2><div class="field"><label for="ename">Name</label><input type="text" id="ename" dir="auto" maxlength="60" required></div>
+  <div class="traits" id="efields" style="margin-bottom:18px"></div>
+  <div class="row"><button class="go">Save character</button><button type="button" id="ecancel">Cancel</button></div></form></dialog>
+<div id="toast" role="alert"></div>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+// key: [label, suggestions, placeholder]. Suggestions are only hints, any text is accepted.
+const T={gender:["Gender",["man","woman"]],age:["Age",null],skin:["Skin tone",["fair","light","olive","light brown","tan","brown","dark brown","deep"]],face:["Face shape",["oval","round","square","long","heart-shaped","angular"]],
+ eyes:["Eye color",["black","dark brown","brown","hazel","amber","green","blue","gray"]],eye_shape:["Eye shape",["almond","round","deep-set","hooded","upturned"]],hair:["Hair color",["black","dark brown","brown","blond","red","gray","white","blue"]],
+ hair_style:["Hair style",["short straight","short curly","buzz cut","fade","shoulder-length wavy","long straight","long curly","bald"]],facial_hair:["Facial hair",["clean-shaven","light stubble","short beard","full beard","mustache","goatee"]],build:["Body build",["slim","athletic","average","muscular","stocky","heavy"]],
+ height:["Height",["short","average","tall","very tall"]],marks:["Distinguishing marks",null,"small scar above the left eyebrow"],extra:["More details",null,"thick straight eyebrows, wide jaw, thin lips"]};
+const DEF={gender:"man",age:"30",skin:"olive",face:"oval",eyes:"dark brown",hair:"black",hair_style:"short curly",build:"athletic",height:"average"};
+let S={characters:[],images:[],jobs:[],timings:{},settings:{},plan:null},E=null,mode="quality",who=null,editing=null,filter="all",busy=false;
+const el=(tag,props={},...kids)=>{const n=document.createElement(tag);for(const[k,v]of Object.entries(props)){if(k in n&&k!=="list")n[k]=v;else n.setAttribute(k,v)}n.append(...kids.filter(k=>k!=null));return n};
+const src=f=>"/images/"+f,byId=id=>S.images.find(i=>i.id===id),person=id=>S.characters.find(c=>c.id===id);
+function toast(t){const n=$("#toast");n.textContent=t;n.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>n.classList.remove("show"),5500)}
+async function api(path,body){let r;try{r=await fetch("/api/"+path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})}catch{throw Error("Soul is closed. Run Start Soul again.")}
+  const d=await r.json();if(!r.ok)throw Error(d.error||"Something went wrong");return d}
+async function act(path,body,ok){try{const r=await api(path,body);if(ok)toast(ok);await refresh();return r}catch(e){toast(e.message)}}
+const secs=t=>t<90?Math.round(t)+" s":(t/60).toFixed(1)+" min";
+function fields(box,pre,vals){$(box).replaceChildren(...Object.entries(T).map(([k,[label,opts,ph]])=>{const id=pre+k,lid=id+"-list";
+  return el("div",{className:k==="marks"||k==="extra"?"wide":""},el("label",{htmlFor:id},label),el("input",{id,type:k==="age"?"number":"text",min:"18",max:"100",maxLength:300,dir:"auto",required:k==="age",placeholder:ph||"",value:vals[k]||"",...(opts?{list:lid}:{})}),opts?el("datalist",{id:lid},...opts.map(o=>el("option",{value:o}))):null)}))}
+const read=pre=>Object.fromEntries(Object.keys(T).map(k=>[k,$("#"+pre+k).value]));
+const summary=t=>[t.age&&t.age+" years",t.eyes&&t.eyes+" eyes",t.hair&&t.hair+" hair",t.skin&&t.skin+" skin",t.build].filter(Boolean).join(", ");
+function tab(name){for(const b of document.querySelectorAll("nav button")){const on=b.dataset.tab===name;on?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current");$("#"+b.dataset.tab).hidden=!on}}
+function choose(id){who=id;const c=person(id);$("#charbox").hidden=!c;if(c)fields("#tfields","t-",c.traits);locked();draw()}
+function locked(){const on=$("#lock").checked;$("#lockhint").textContent=on?"The prompt only changes pose, action, clothes and place.":"You can change the details below, or describe bigger changes in the prompt.";
+  document.querySelectorAll("#tfields input").forEach(i=>i.disabled=on);if(on&&person(who))for(const k in T)$("#t-"+k).value=person(who).traits[k]||"";$("#tweak").open=!on}
+function drawFaces(){const mk=c=>el("button",{className:"face",ariaPressed:String(who===(c?.id??null)),title:c?.name||"No character",onclick:()=>choose(c?.id??null)},c?.cover?el("img",{src:src(c.cover),alt:""}):el("div",{className:"blank"},c?c.name[0]:"∅"),el("span",{dir:"auto"},c?.name||"None"));
+  $("#faces").replaceChildren(mk(null),...S.characters.map(mk))}
+const total=()=>{const p=$("#prompt").value,n=$("#split").checked?p.split("\n").filter(s=>s.trim()).length:+!!p.trim();return n*(+$("#count").value||1)};
+const size=m=>Math.round(S.plan[m].side*S.plan[m].upscale);
+function drawModes(){if(!S.plan)return;
+  $("#modes").replaceChildren(...["quality","speed"].map(k=>el("button",{className:"mode",ariaPressed:String(k===mode),onclick(){mode=k;drawModes()}},el("b",{},k==="quality"?"Quality":"Speed"),el("small",{},size(k)+" px"),el("small",{},S.timings[k]?"about "+secs(S.timings[k])+" each":"not timed yet"))));
+  const n=total(),b=$("#run"),missing=E?.online&&!E.installed.includes(S.plan.model);b.textContent=n>1?`Create ${n} images`:"Create image";b.disabled=busy||!n||!E?.online||missing;
+  $("#need").replaceChildren(...(!E?.online?["The engine is not running. Create turns on when it connects."]:missing?["The image model is not installed. ",el("button",{onclick(){tab("setup")}},"Go to Setup")]:[]))}
+function drawJobs(){const name={queued:"Waiting",running:"Creating"};
+  $("#jobs").replaceChildren(...S.jobs.filter(j=>j.status!=="done"&&j.status!=="cancelled").map(j=>el("div",{className:"job"},j.preview?el("img",{src:j.preview,alt:"Preview"}):null,el("div",{},el("p",{dir:"auto"},j.title),j.status==="failed"?el("p",{className:"error"},j.error):el("div",{},el("progress",{max:j.total,value:j.done+j.progress}),el("small",{className:"hint"},`${name[j.status]}, ${j.done} of ${j.total}`))),j.status!=="failed"?el("button",{onclick:()=>act("cancel",{id:j.id})},"Cancel"):null)))}
+function drawGallery(){const f=$("#filter");f.replaceChildren(el("option",{value:"all"},"All"),el("option",{value:"star"},"Favorites"),...S.characters.map(c=>el("option",{value:c.id},c.name)));f.value=filter;if(!f.value)filter=f.value="all";
+  const list=S.images.filter(i=>filter==="all"||(filter==="star"?i.star:i.character===filter));
+  $("#gallery").replaceChildren(list.length?el("div",{className:"sheet"},...list.map(i=>el("div",{className:"shot"+(i.star?" star":"")},el("button",{onclick:()=>view(i.id),ariaLabel:"Open: "+i.scene},el("img",{src:src(i.file),alt:"",loading:"lazy",width:i.width,height:i.height,style:"height:auto"}))))):
+    el("div",{className:"empty"},filter==="all"?"Your images appear here.":"No images here yet.",filter==="all"&&!S.characters.length?el("div",{},el("button",{onclick(){tab("people");openEdit()}},"Create your first character")):null))}
+function drawPeople(){$("#plist").replaceChildren(...(S.characters.length?S.characters.map(c=>el("article",{className:"person"},c.cover?el("img",{src:src(c.cover),alt:""}):el("div",{className:"blank"},c.name[0]),el("div",{},el("h2",{style:"margin:0",dir:"auto"},c.name),el("p",{dir:"auto"},summary(c.traits))),
+  el("div",{className:"row"},el("button",{className:"go",onclick(){$("#lock").checked=true;choose(c.id);tab("studio");$("#prompt").focus()}},"Use"),el("button",{onclick:()=>openEdit(c)},"Edit"),el("button",{className:"danger",onclick(){if(confirm(`Delete ${c.name}? Their images stay in the gallery.`))act("delete-character",{id:c.id})}},"Delete")))):
+  [el("div",{className:"empty",style:"grid-column:1/-1"},"Set age, eyes, hair, skin and build once. Pick the character later and every detail comes back.")]))}
+function drawSetup(){if(!S.plan)return;$("#warn").textContent=S.plan.warn;
+  $("#plan").replaceChildren(...["quality","speed"].map(k=>el("tr",{},el("td",{},el("b",{},k==="quality"?"Quality":"Speed")),el("td",{},size(k)+" px"),el("td",{},String(S.plan[k].steps)),el("td",{},S.timings[k]?secs(S.timings[k]):"Not timed yet"))));
+  if(!E)return;$("#mlist").replaceChildren(...Object.entries(E.models).map(([k,m])=>{const d=E.downloads[k]||{},st=E.installed.includes(k)?"Installed":d.status==="running"?el("div",{style:"min-width:140px"},el("progress",{max:1,value:d.percent}),el("small",{},Math.round(d.percent*100)+"%, "+(d.speed/1048576).toFixed(1)+" MB/s")):el("div",{},el("button",{className:k===S.plan.model?"go":"",disabled:!E.online,onclick(){act("download",{model:k}).then(engine)}},d.status==="failed"?"Try again":"Download"),d.error?el("p",{className:"error"},d.error):null);
+    return el("tr",{},el("td",{},el("b",{},m.title),el("p",{className:"hint",style:"margin:0"},(k===S.plan.model?"Used on this computer. ":"")+m.note)),el("td",{style:"white-space:nowrap"},m.gb+" GB"),el("td",{},st))}))}
+function view(id){const i=byId(id);if(!i)return;$("#vimg").src=src(i.file);$("#vtext").textContent=i.scene;$("#vmeta").textContent=`${i.mode==="quality"?"Quality":"Speed"}, ${i.width}×${i.height}, seed ${i.seed}`+[label(S.cameras,i.camera),label(S.lights,i.light)].filter(Boolean).map(t=>", "+t).join("");
+  const close=()=>$("#view").close(),b=(t,f,cls="")=>el("button",{className:cls,onclick:f},t),c=person(i.character);
+  $("#vacts").replaceChildren(...[c&&c.cover!==i.file?b("Set as character cover",async()=>{await act("set-cover",{image:id},"Cover set. New locked images start from this one's seed.");view(id)},"go"):null,
+    b(i.star?"Remove from favorites":"Add to favorites",async()=>{await act("star",{id});view(id)}),b("Reuse prompt",()=>{$("#prompt").value=i.scene;pick("look",i.look);pick("camera",i.camera||"auto");pick("light",i.light||"auto");camOff();close();tab("studio");choose(c?c.id:null)}),
+    el("a",{href:src(i.file),download:"soul-"+id.slice(0,8)+"."+i.file.split(".").pop(),style:"color:var(--text);padding:6px 0"},"Save a copy"),b("Delete image",()=>{if(confirm("Delete this image for good?")){close();act("delete-image",{id})}},"danger"),b("Close",close)].filter(Boolean));if(!$("#view").open)$("#view").showModal()}
+function openEdit(c){editing=c?.id||null;$("#etitle").textContent=c?"Edit "+c.name:"New character";$("#ename").value=c?.name||"";fields("#efields","e-",c?.traits||DEF);$("#edit").showModal()}
+function specs(){for(const k of["gpu","vram","ram"])$("#"+k).value=S.settings.specs?.[k]??""}
+function draw(){drawFaces();drawModes();drawJobs();drawGallery();drawPeople();drawSetup()}
+const PICKS=["look","camera","light","aspect"];
+function menus(){for(const[id,list]of[["camera",S.cameras],["light",S.lights]]){const groups=[...new Set(list.map(o=>o.group))];
+    $("#"+id).replaceChildren(el("option",{value:"auto"},"Auto"),...groups.map(g=>el("optgroup",{label:g},...list.filter(o=>o.group===g).map(o=>el("option",{value:o.id},o.label)))))}
+  for(const k of PICKS)try{pick(k,localStorage["soul-"+k])}catch{}camOff()}
+function pick(k,v){const n=$("#"+k);if(v&&[...n.options].some(o=>o.value===v))n.value=v}
+function camOff(){const n=$("#camera"),off=S.drawn.includes($("#look").value);n.disabled=off;n.title=off?"Not used for drawn looks":""}
+const label=(list,id)=>list.find(o=>o.id===id)?.label;
+let last="",first=true;
+async function refresh(){const d=await api("state"),key=JSON.stringify([d.characters,d.images,d.settings,d.timings]);S=d;if(first){first=false;specs();menus()}if(who&&!person(who))choose(null);if(key!==last){last=key;draw()}else drawJobs()}
+async function engine(){try{E=await api("engine")}catch{E=null}
+  const n=$("#engine"),st=E?.backend,loading=st?.any_loading||["loading","some_loading"].includes(st?.status),bad=st?.class==="error";n.className=E?.online&&!bad?"on":"off";
+  n.replaceChildren("Engine: ",el("b",{},!E?"Soul is closed":!E.online?"not running":bad?"problem, see the SwarmUI window":loading?"starting":"ready"));drawModes();drawSetup()}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>tab(b.dataset.tab));
+$("#prompt").oninput=$("#count").oninput=$("#split").onchange=drawModes;$("#lock").checked=true;$("#lock").onchange=locked;
+for(const k of PICKS)$("#"+k).onchange=()=>{try{localStorage["soul-"+k]=$("#"+k).value}catch{}camOff()};
+$("#filter").onchange=e=>{filter=e.target.value;drawGallery()};$("#folder").onclick=()=>act("open-folder",{});$("#newp").onclick=()=>openEdit();$("#ecancel").onclick=()=>$("#edit").close();
+$("#specs").onsubmit=async e=>{e.preventDefault();await act("save-specs",{gpu:$("#gpu").value,vram:$("#vram").value,ram:$("#ram").value},"Specs saved.")};
+$("#detect").onclick=async()=>{await act("save-specs",{reset:true},"Specs detected.");specs()};
+$("#eform").onsubmit=async e=>{e.preventDefault();const r=await act("save-character",{id:editing,name:$("#ename").value,traits:read("e-")});if(r){$("#edit").close();if(who===r.id)choose(r.id)}};
+$("#run").onclick=async()=>{busy=true;drawModes();await act("generate",{character:who,prompt:$("#prompt").value,split:$("#split").checked,locked:$("#lock").checked,traits:who?read("t-"):null,mode,look:$("#look").value,camera:$("#camera").value,light:$("#light").value,aspect:$("#aspect").value,count:+$("#count").value});busy=false;drawModes()};
+tab("studio");
+(async function loop(){try{await refresh()}catch{}setTimeout(loop,S.jobs.some(j=>["queued","running"].includes(j.status))?1000:4000)})();
+(async function loop(){await engine();setTimeout(loop,Object.values(E?.downloads||{}).some(d=>d.status==="running")?1500:6000)})();
+</script>
+</body>
+</html>

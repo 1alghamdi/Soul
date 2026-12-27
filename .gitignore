@@ -1,0 +1,9 @@
+# Your images, characters and settings stay on your computer
+/data/
+/swarm_path.txt
+
+# The engine and models are downloaded by "1 - Install Engine.bat"
+/engine/SwarmUI/
+
+__pycache__/
+*.pyc

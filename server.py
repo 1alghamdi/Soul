@@ -1,0 +1,818 @@
+# -*- coding: utf-8 -*-
+"""Soul - a local image and character generator that drives SwarmUI.
+
+Standard library only, so it runs on the Python that ships with SwarmUI's ComfyUI.
+Everything is stored in ./data next to this file. Listens on 127.0.0.1 only.
+"""
+import argparse
+import base64
+import ctypes
+import http.client
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlparse
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(ROOT, "data")
+IMAGES = os.path.join(DATA, "images")
+DB_FILE = os.path.join(DATA, "soul.json")
+HF = "https://huggingface.co/"
+
+# ---------------------------------------------------------------- models and modes
+# Sizes are the main file only. SwarmUI fetches the text encoder and VAE by itself on first use.
+KREA = HF + "Comfy-Org/Krea-2/resolve/main/diffusion_models/"
+MODELS = {
+    "krea2": {"title": "Krea 2 Turbo (FP8)", "file": "krea2_turbo_fp8_scaled", "gb": 13.1,
+              "note": "Best quality. Recommended for most cards.", "url": KREA + "krea2_turbo_fp8_scaled.safetensors"},
+    "krea2_small": {"title": "Krea 2 Turbo (NVFP4)", "file": "krea2_turbo_nvfp4", "gb": 7.7,
+                    "note": "Smaller file for RTX 50 cards with less than 12 GB.",
+                    "url": KREA + "krea2_turbo_nvfp4.safetensors"},
+}
+MODES = ("quality", "speed")
+ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "4:3": (4, 3), "2:3": (2, 3), "9:16": (9, 16), "16:9": (16, 9)}
+# Base text for each look, then the camera and light used when those are left on Auto.
+LOOKS = {
+    "photo": ("Candid real photograph, realistic skin texture with pores and small imperfections, "
+              "true-to-life colors, unretouched.", "Natural depth of field.", "Natural light."),
+    "studio": ("Professional studio photograph, realistic skin texture, clean background.",
+               "85mm lens.", "Softbox lighting."),
+    "cinematic": ("Cinematic film still, subtle film grain.", "Shallow depth of field.",
+                  "Dramatic motivated lighting."),
+    "game": ("High-end video game character render, detailed materials.", "", "Real-time engine lighting."),
+    "illustration": ("Detailed digital illustration, confident linework, painterly shading.", "", ""),
+    "none": ("", "", ""),
+}
+DRAWN = ("game", "illustration")  # A camera makes no sense for these.
+# id: (group, label, prompt text). The text describes what the camera does to a picture, because a name
+# alone is a weak hint. Devices are kept out of the frame by CAMERA_NOTE.
+CAMERA_NOTE = " The camera is not visible in the picture."
+CAMERAS = {
+    "iphone": ("Phone", "iPhone, main camera", "Casual photo taken on an iPhone, 24mm wide view, almost everything in "
+               "focus, bright shadows, slight phone sharpening."),
+    "iphone_portrait": ("Phone", "iPhone, Portrait mode", "Photo taken on an iPhone in Portrait mode, 48mm view, "
+                        "softly blurred background, phone color processing."),
+    "iphone_selfie": ("Phone", "iPhone, selfie", "Front camera selfie taken on an iPhone at arm's length, slight wide "
+                      "angle distortion, slightly soft detail. The arm may reach toward the viewer, no phone visible."),
+    "galaxy": ("Phone", "Samsung Galaxy", "Casual photo taken on a Samsung Galaxy phone, vivid colors, high dynamic "
+               "range, crisp phone sharpening, deep focus."),
+    "old_phone": ("Phone", "Old phone", "Low quality photo from a 2010 phone camera, soft detail, noise in the "
+                  "shadows, faded colors."),
+    "canon_85": ("Professional", "Canon R5, 85mm portrait", "Shot on a Canon EOS R5 with an 85mm f/1.2 lens, warm "
+                 "natural skin tones, sharp eyes, creamy blurred background."),
+    "canon_35": ("Professional", "Canon R5, 35mm story", "Shot on a Canon EOS R5 with a 35mm f/1.4 lens, person shown "
+                 "within the surroundings, warm natural skin tones."),
+    "sony_50": ("Professional", "Sony A7, 50mm natural", "Shot on a Sony A7 IV with a 50mm f/1.8 lens, natural "
+                "perspective, neutral colors, fine detail."),
+    "nikon_200": ("Professional", "Nikon Z8, 200mm sport", "Shot on a Nikon Z8 with a 70-200mm f/2.8 lens at 200mm, "
+                  "compressed background, fast shutter freezing the motion."),
+    "fuji": ("Professional", "Fujifilm X100, street", "Shot on a Fujifilm X100 with a 35mm equivalent lens, documentary "
+             "street style, soft film-like colors."),
+    "film35": ("Film", "35mm film", "Shot on 35mm Kodak Portra 400 film, visible fine grain, soft highlights, warm "
+               "pastel colors."),
+    "disposable": ("Film", "Disposable camera", "Shot on a disposable film camera, direct flash, heavy grain, slight "
+                   "color cast, dark edges."),
+    "polaroid": ("Film", "Instant film", "Instant film photo, soft focus, low contrast, faded creamy colors."),
+    "gopro": ("Other", "Action camera", "Action camera shot, ultra wide angle, curved edges, everything in focus."),
+    "cctv": ("Other", "Security camera", "Security camera frame, high corner angle, low resolution, washed out colors."),
+}
+LIGHTS = {
+    "room": ("Indoor", "Room light", "Lit by an ordinary ceiling light in a home room, slightly warm, flat and uneven."),
+    "lamp": ("Indoor", "Bedside lamp", "Lit only by one warm table lamp from the side, deep soft shadows, dim room."),
+    "window": ("Indoor", "Window light", "Soft daylight from a large window on one side, gentle shadows across the face."),
+    "office": ("Indoor", "Office light", "Cool white fluorescent ceiling light, even and slightly unflattering."),
+    "gym": ("Indoor", "Gym light", "Hard overhead gym lights, strong shadows that define muscles, light sheen on skin."),
+    "screen": ("Indoor", "Screen glow", "Dark room lit only by the bluish glow of a screen in front of the face."),
+    "golden": ("Outdoor", "Golden hour", "Low warm sun shortly before sunset, long shadows, glowing rim on the hair."),
+    "noon": ("Outdoor", "Midday sun", "Hard midday sun from above, crisp dark shadows, bright highlights."),
+    "overcast": ("Outdoor", "Cloudy day", "Overcast sky, soft even light, muted colors, almost no shadows."),
+    "blue": ("Outdoor", "Blue hour", "Just after sunset, cool blue ambient light with a few warm lights behind."),
+    "street": ("Night", "Street lights", "Night, lit by orange street lamps, dark surroundings, mixed color light."),
+    "neon": ("Night", "Neon", "Night, pink and blue neon signs lighting the face from both sides."),
+    "flash": ("Night", "Direct flash", "Direct on-camera flash at night, bright subject, dark background, hard shadow."),
+    "softbox": ("Studio", "Softbox", "Large softbox slightly above and to the side, smooth flattering light."),
+    "rembrandt": ("Studio", "Rembrandt", "Rembrandt lighting, one key light, small triangle of light on the far cheek."),
+    "rim": ("Studio", "Dark with rim light", "Dark background, narrow rim lights outlining the body, low key."),
+    "candle": ("Studio", "Candles and fire", "Warm flickering firelight from below, deep surrounding darkness."),
+}
+
+
+def menu(table):
+    return [{"id": k, "group": v[0], "label": v[1]} for k, v in table.items()]
+
+
+# Character options, in the order they are written into the prompt.
+TRAITS = ("gender", "age", "skin", "face", "eyes", "eye_shape", "hair", "hair_style", "facial_hair",
+          "build", "height", "marks", "extra")
+TRAIT_TEXT = {"gender": "%s", "age": "%s years old", "skin": "%s skin", "face": "%s face", "eyes": "%s eyes",
+              "eye_shape": "%s eye shape", "hair": "%s hair", "hair_style": "%s hairstyle",
+              "facial_hair": "facial hair: %s", "build": "%s build", "height": "%s height",
+              "marks": "distinguishing marks: %s", "extra": "%s"}
+
+
+class UserError(Exception):
+    """Carries a message that is shown to the person as is."""
+
+
+def detect_specs():
+    """Read the graphics card and memory of this computer. Unknown values stay 0."""
+    specs = {"gpu": "", "vram": 0, "ram": 0}
+    try:
+        flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, **flags).stdout
+        cards = [line.rsplit(",", 1) for line in out.strip().splitlines() if "," in line]
+        if cards:
+            name, mb = max(cards, key=lambda c: float(c[1]))
+            specs.update(gpu=name.strip(), vram=round(float(mb) / 1024))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        if sys.platform == "win32":
+            class Mem(ctypes.Structure):
+                _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                           [(n, ctypes.c_ulonglong) for n in "total avail pt pa vt va ve".split()]
+            mem = Mem(size=ctypes.sizeof(Mem))
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+            total = mem.total
+        else:
+            total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        specs["ram"] = round(total / 1024 ** 3)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return specs
+
+
+def make_plan(specs):
+    """Settings for both modes. Speed drops the enlarging pass, never the steps, so it stays clean."""
+    vram, ram = specs["vram"], specs["ram"]
+    model = "krea2_small" if 0 < vram < 12 and re.search(r"RTX 50\d\d", specs["gpu"]) else "krea2"
+    if vram >= 16:
+        side, upscale = 1280, 1.5
+    elif vram >= 12:
+        side, upscale = 1280, 1.25
+    elif vram >= 8:
+        side, upscale = 1024, 1.25
+    else:
+        side, upscale = 1024, 1
+    warn = ""
+    if not vram:
+        warn = "No NVIDIA card was detected. Enter your specs by hand if this is wrong."
+    elif vram < 16 and ram and ram < 32:
+        warn = "The model will spill into system memory and yours may be too small. Close other apps before generating."
+    return {"model": model, "warn": warn,
+            "speed": {"side": 1024, "steps": 8, "upscale": 1},
+            "quality": {"side": side, "steps": 12, "upscale": upscale}}
+
+
+def dimensions(side, aspect):
+    """Keep the pixel count of side*side, in the asked shape, in multiples of 32."""
+    if aspect not in ASPECTS:
+        raise UserError("Unknown aspect ratio.")
+    w, h = ASPECTS[aspect]
+    scale = (side * side / (w * h)) ** 0.5
+    return tuple(max(256, int(round(v * scale / 32)) * 32) for v in (w, h))
+
+
+def clean_text(value, limit):
+    # < and > start special commands in SwarmUI prompts.
+    return str(value or "").replace("<", "(").replace(">", ")").strip()[:limit]
+
+
+def clean_traits(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    out = {k: clean_text(raw.get(k), 300) for k in TRAITS}
+    try:
+        age = int(out["age"])
+    except ValueError:
+        raise UserError("Age must be a number.")
+    if not 18 <= age <= 100:
+        raise UserError("Age must be between 18 and 100.")
+    out["age"] = str(age)
+    return out
+
+
+def describe(traits):
+    return ", ".join(TRAIT_TEXT[k] % traits[k] for k in TRAITS if traits.get(k))
+
+
+def build_prompt(traits, scene, look, locked, camera, light):
+    parts = []
+    if traits:
+        parts.append("One person: " + describe(traits) + ".")
+        if locked:
+            parts.append("Every one of these physical details must be clearly visible and exactly as written. "
+                         "The scene below only changes pose, action, clothing and place.")
+    parts.append(scene)
+    base, auto_camera, auto_light = LOOKS[look]
+    if camera != "auto" and look not in DRAWN:
+        cam = CAMERAS[camera][2] + CAMERA_NOTE
+    else:
+        cam = auto_camera
+    lit = "Lighting: " + LIGHTS[light][2] if light != "auto" else auto_light
+    style = " ".join(t for t in (base, cam, lit) if t)
+    if style:
+        parts.append(style)
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------- storage
+class Store:
+    def __init__(self):
+        os.makedirs(IMAGES, exist_ok=True)
+        self.lock = threading.RLock()
+        self.db = {"characters": [], "images": [], "timings": {}, "settings": {"specs": None, "detected": None}}
+        if os.path.exists(DB_FILE):
+            try:
+                with open(DB_FILE, encoding="utf-8") as f:
+                    self.db.update(json.load(f))
+            except ValueError:
+                # Never overwrite a damaged file: keep it for recovery.
+                shutil.copy(DB_FILE, DB_FILE + ".broken-%d" % time.time())
+
+    def save(self):
+        with self.lock:
+            tmp = DB_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.db, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, DB_FILE)
+
+    def character(self, cid):
+        for c in self.db["characters"]:
+            if c["id"] == cid:
+                return c
+        raise UserError("Character not found.")
+
+    def image(self, iid):
+        for i in self.db["images"]:
+            if i["id"] == iid:
+                return i
+        raise UserError("Image not found.")
+
+
+def mime(name):
+    return {"jpg": "image/jpeg", "webp": "image/webp"}.get(name.rsplit(".", 1)[-1], "image/png")
+
+
+def sniff_ext(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    raise UserError("The engine returned something that is not an image.")
+
+
+# ---------------------------------------------------------------- SwarmUI client
+class WebSocket:
+    """Small RFC 6455 client: text messages, fragments, ping, close."""
+
+    def __init__(self, host, port, path, timeout):
+        self.sock = socket.create_connection((host, port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((
+            "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, host, port, key)).encode())
+        self.sock.settimeout(timeout)
+        self.file = self.sock.makefile("rb")
+        status = self.file.readline()
+        if b" 101 " not in status:
+            self.close()
+            raise UserError("The engine refused the connection: " + status.decode("latin1").strip())
+        while self.file.readline() not in (b"\r\n", b""):
+            pass
+
+    def _frame(self, opcode, data):
+        n = len(data)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        if n:
+            pad = (mask * (n // 4 + 1))[:n]
+            data = (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(n, "big")
+        self.sock.sendall(head + mask + data)
+
+    def send(self, obj):
+        self._frame(1, json.dumps(obj).encode())
+
+    def _read(self, n):
+        data = self.file.read(n)
+        if len(data) < n:
+            raise ConnectionError("closed")
+        return data
+
+    def receive(self):
+        """Next JSON message, or None when the server closes."""
+        whole = b""
+        while True:
+            a, b = self._read(2)
+            size = b & 0x7F
+            if size == 126:
+                size = struct.unpack(">H", self._read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self._read(8))[0]
+            data = self._read(size) if size else b""
+            op = a & 0x0F
+            if op == 8:
+                return None
+            if op == 9:
+                self._frame(10, data)
+                continue
+            if op == 10:
+                continue
+            whole += data
+            if a & 0x80:
+                return json.loads(whole.decode("utf-8"))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class Swarm:
+    def __init__(self, host, port):
+        self.host, self.port, self.session = host, port, None
+
+    def post(self, route, body=None, timeout=15):
+        for attempt in (0, 1):
+            payload = dict(body or {})
+            if route != "GetNewSession":
+                payload["session_id"] = self.ensure_session()
+            raw = json.dumps(payload).encode()
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            try:
+                conn.request("POST", "/API/" + route, raw, {"Content-Type": "application/json"})
+                out = json.loads(conn.getresponse().read().decode("utf-8"))
+            finally:
+                conn.close()
+            if out.get("error_id") == "invalid_session_id" and attempt == 0:
+                self.session = None
+                continue
+            if out.get("error"):
+                raise UserError(str(out["error"]))
+            return out
+
+    def ensure_session(self):
+        if not self.session:
+            self.session = self.post("GetNewSession")["session_id"]
+        return self.session
+
+    def stream(self, route, body, timeout=3600):
+        for attempt in (0, 1):
+            ws = WebSocket(self.host, self.port, "/API/" + route, timeout)
+            try:
+                ws.send(dict(body, session_id=self.ensure_session()))
+                retry = False
+                while True:
+                    try:
+                        msg = ws.receive()
+                    except ConnectionError:
+                        raise UserError("The connection to the engine dropped before it finished. Check the SwarmUI window.")
+                    if msg is None:
+                        return
+                    if msg.get("error_id") == "invalid_session_id" and attempt == 0:
+                        self.session, retry = None, True
+                        break
+                    if msg.get("error"):
+                        raise UserError(str(msg["error"]))
+                    if msg.get("socket_intention") == "close":
+                        return
+                    yield msg
+                if not retry:
+                    return
+            finally:
+                ws.close()
+
+    def fetch(self, path):
+        if path.startswith("data:"):
+            return base64.b64decode(path.split(",", 1)[1])
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=60)
+        try:
+            conn.request("GET", "/" + quote(unquote(path).lstrip("/")))
+            res = conn.getresponse()
+            data = res.read()
+            if res.status != 200:
+                raise UserError("The image was made but could not be fetched from the engine (%d)." % res.status)
+            return data
+        finally:
+            conn.close()
+
+    def installed(self):
+        files = self.post("ListModels", {"path": "", "depth": 10, "subtype": "Stable-Diffusion",
+                                         "allowRemote": False}).get("files", [])
+        have = {norm(f["name"]): f["name"] for f in files}
+        return {k: have[norm(m["file"])] for k, m in MODELS.items() if norm(m["file"]) in have}
+
+
+def norm(name):
+    base = re.sub(r"\.(safetensors|gguf|sft)$", "", name.replace("\\", "/").split("/")[-1].lower())
+    return re.sub(r"[^a-z0-9]", "", base)
+
+
+def explain(err):
+    """Turn a raw engine failure into something the person can act on."""
+    if isinstance(err, (ConnectionRefusedError, socket.timeout, TimeoutError)):
+        return "The engine (SwarmUI) is not answering. Check that it is running, then try again."
+    text = str(err)
+    if re.search(r"out of memory|OutOfMemory|allocat|paging file", text, re.I):
+        return "Not enough memory for this mode. Try Speed, or lower the VRAM value in Setup. Engine message: " + text[:300]
+    if isinstance(err, UserError):
+        return text
+    return "Something went wrong: " + text[:300]
+
+
+# ---------------------------------------------------------------- work queue
+class Jobs:
+    def __init__(self, store, swarm):
+        self.store, self.swarm = store, swarm
+        self.jobs, self.queue, self.lock = [], queue.Queue(), threading.Lock()
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def add(self, items, mode, character_id, title):
+        job = {"id": uuid.uuid4().hex[:12], "title": title, "mode": mode, "character": character_id,
+               "status": "queued", "total": sum(i["count"] for i in items), "done": 0, "progress": 0,
+               "preview": None, "error": None, "_items": items, "_cancel": False}
+        with self.lock:
+            # Finished and failed jobs leave the list once something new is asked for.
+            self.jobs = [j for j in self.jobs if j["status"] in ("queued", "running")] + [job]
+        self.queue.put(job)
+        return self.public(job)
+
+    @staticmethod
+    def public(job):
+        return {k: v for k, v in job.items() if not k.startswith("_")}
+
+    def cancel(self, jid):
+        for job in self.jobs:
+            if job["id"] == jid and job["status"] in ("queued", "running"):
+                job["_cancel"] = True
+                if job["status"] == "running":
+                    self.swarm.post("InterruptAll", {"other_sessions": False})
+                else:
+                    job["status"] = "cancelled"
+
+    def loop(self):
+        while True:
+            job = self.queue.get()
+            if job["_cancel"]:
+                continue
+            job["status"] = "running"
+            try:
+                for item in job["_items"]:
+                    if job["_cancel"]:
+                        break
+                    self.run(job, item)
+                job["status"] = "cancelled" if job["_cancel"] else "done"
+            except Exception as err:  # one failed job must not stop the queue
+                job["status"] = "cancelled" if job["_cancel"] else "failed"
+                job["error"] = None if job["_cancel"] else explain(err)
+            job["preview"] = None
+
+    def run(self, job, item):
+        store = self.store
+        plan = make_plan(store.db["settings"]["specs"])
+        cfg, key = plan[job["mode"]], plan["model"]
+        names = self.swarm.installed()
+        if key not in names:
+            raise UserError("%s is not installed yet. Download it from the Setup page." % MODELS[key]["title"])
+        width, height = dimensions(cfg["side"], item["aspect"])
+        body = {"images": item["count"], "prompt": item["prompt"], "model": names[key], "width": width,
+                "height": height, "seed": item["seed"], "steps": cfg["steps"], "cfgscale": 1}
+        if cfg["upscale"] > 1:
+            body.update(refinerupscale=cfg["upscale"], refinercontrolpercentage=0.3)
+        last, got = time.time(), 0
+        for msg in self.swarm.stream("GenerateText2ImageWS", body):
+            if "gen_progress" in msg:
+                p = msg["gen_progress"]
+                job["progress"] = round(float(p.get("overall_percent") or 0), 3)
+                if p.get("preview"):
+                    job["preview"] = p["preview"]
+            if "image" in msg:
+                image = msg["image"]
+                path = image["image"] if isinstance(image, dict) else image
+                data = self.swarm.fetch(path)
+                name = "%s.%s" % (uuid.uuid4().hex, sniff_ext(data))
+                with open(os.path.join(IMAGES, name), "wb") as f:
+                    f.write(data)
+                now = time.time()
+                with store.lock:
+                    store.db["images"].append({
+                        "id": name.split(".")[0], "file": name, "character": job["character"],
+                        "scene": item["scene"], "traits": item["traits"], "look": item["look"],
+                        "camera": item["camera"], "light": item["light"], "mode": job["mode"],
+                        "seed": item["seed"] + got,
+                        "width": int(width * cfg["upscale"]), "height": int(height * cfg["upscale"]),
+                        "created": int(now), "star": False})
+                    # The first image also pays for loading the model, so only later ones measure speed.
+                    if got or job["done"]:
+                        t = store.db["timings"].setdefault(job["mode"], [])
+                        t.append(round(now - last, 1))
+                        del t[:-10]
+                    store.save()
+                got, last = got + 1, now
+                job["done"] += 1
+                job["progress"] = 0
+        if not got and not job["_cancel"]:
+            raise UserError("The engine finished without an image. See the SwarmUI window for details.")
+
+
+class Downloads:
+    def __init__(self, swarm):
+        self.swarm, self.state, self.lock = swarm, {}, threading.Lock()
+
+    def start(self, key):
+        if key not in MODELS:
+            raise UserError("Unknown model.")
+        with self.lock:
+            if self.state.get(key, {}).get("status") == "running":
+                return
+            self.state[key] = {"status": "running", "percent": 0, "speed": 0}
+        threading.Thread(target=self.run, args=(key,), daemon=True).start()
+
+    def run(self, key):
+        m, st = MODELS[key], self.state[key]
+        try:
+            ok = False
+            for msg in self.swarm.stream("DoModelDownloadWS",
+                                         {"url": m["url"], "type": "Diffusion-Models", "name": m["file"]}):
+                if "current_percent" in msg:
+                    st["percent"], st["speed"] = msg["current_percent"], msg.get("per_second", 0)
+                ok = ok or bool(msg.get("success"))
+            if not ok:
+                raise UserError("The download stopped before it finished. Try again.")
+            st.update(status="done", percent=1)
+        except Exception as err:
+            st.update(status="failed", error=explain(err))
+
+
+# ---------------------------------------------------------------- web server
+class App:
+    def __init__(self, host, port):
+        self.store = Store()
+        self.swarm = Swarm(host, port)
+        self.jobs = Jobs(self.store, self.swarm)
+        self.downloads = Downloads(self.swarm)
+        settings = self.store.db["settings"]
+        settings["detected"] = detect_specs()
+        if not settings.get("specs"):
+            settings["specs"] = dict(settings["detected"])
+        self.store.save()
+
+    def state(self, _):
+        db = self.store.db
+        with self.store.lock:
+            timings = {k: round(sum(v) / len(v), 1) for k, v in db["timings"].items() if v}
+            return {"characters": db["characters"], "images": db["images"][::-1], "settings": db["settings"],
+                    "cameras": menu(CAMERAS), "lights": menu(LIGHTS), "drawn": DRAWN,
+                    "plan": make_plan(db["settings"]["specs"]), "timings": timings,
+                    "jobs": [Jobs.public(j) for j in self.jobs.jobs]}
+
+    def engine(self, _):
+        out = {"online": False, "backend": None, "installed": [], "downloads": self.downloads.state,
+               "models": {k: {f: m[f] for f in ("title", "gb", "note")} for k, m in MODELS.items()}}
+        try:
+            status = self.swarm.post("GetCurrentStatus", timeout=5)
+            out.update(online=True, backend=status.get("backend_status"), installed=list(self.swarm.installed()))
+        except (OSError, UserError, ValueError, http.client.HTTPException) as err:
+            out["error"] = explain(err)
+        return out
+
+    def save_character(self, b):
+        name = clean_text(b.get("name"), 60)
+        if not name:
+            raise UserError("Give the character a name.")
+        fields = {"name": name, "traits": clean_traits(b.get("traits"))}
+        with self.store.lock:
+            if b.get("id"):
+                c = self.store.character(b["id"])
+                c.update(fields)
+            else:
+                c = dict(fields, id=uuid.uuid4().hex[:12], seed=random.randrange(1, 2 ** 31), cover=None,
+                         created=int(time.time()))
+                self.store.db["characters"].append(c)
+            self.store.save()
+            return c
+
+    def delete_character(self, b):
+        with self.store.lock:
+            c = self.store.character(b.get("id"))
+            self.store.db["characters"].remove(c)
+            for i in self.store.db["images"]:
+                if i["character"] == c["id"]:
+                    i["character"] = None
+            self.store.save()
+        return {}
+
+    def set_cover(self, b):
+        """The cover is only the thumbnail in the list. It is never sent to the model."""
+        with self.store.lock:
+            img = self.store.image(b.get("image"))
+            c = self.store.character(img["character"])
+            c["cover"] = img["file"]
+            # Later pictures start from the seed that made this one, which keeps results closer to it.
+            c["seed"] = img["seed"]
+            self.store.save()
+            return c
+
+    def generate(self, b):
+        character = self.store.character(b["character"]) if b.get("character") else None
+        mode, look, aspect, locked = b.get("mode"), b.get("look", "photo"), b.get("aspect", "1:1"), bool(b.get("locked"))
+        if mode not in MODES or look not in LOOKS:
+            raise UserError("Unknown mode or look.")
+        camera, light = b.get("camera") or "auto", b.get("light") or "auto"
+        if camera not in ("auto", *CAMERAS) or light not in ("auto", *LIGHTS):
+            raise UserError("Unknown camera or light.")
+        dimensions(1024, aspect)
+        try:
+            count = max(1, min(8, int(b.get("count", 1))))
+        except (TypeError, ValueError):
+            raise UserError("Images per scene must be a number.")
+        text = str(b.get("prompt", ""))
+        # One scene per line, unless the person asked for a single long prompt.
+        scenes = [clean_text(t, 4000) for t in (text.splitlines() if b.get("split") else [" ".join(text.split())])]
+        scenes = [t for t in scenes if t][:30]
+        if not scenes:
+            raise UserError("Write a prompt first.")
+        traits = None
+        if character:
+            traits = character["traits"] if locked else clean_traits(b.get("traits") or character["traits"])
+        items = []
+        for scene in scenes:
+            seed = random.randrange(1, 2 ** 31)
+            if character and locked:
+                used = sum(1 for i in self.store.db["images"]
+                           if i["character"] == character["id"] and i["scene"] == scene
+                           and (i.get("camera", "auto"), i.get("light", "auto")) == (camera, light))
+                seed = character["seed"] + used
+            items.append({"count": count, "aspect": aspect, "seed": seed, "scene": scene, "traits": traits,
+                          "look": look, "camera": camera, "light": light,
+                          "prompt": build_prompt(traits, scene, look, locked, camera, light)})
+        return self.jobs.add(items, mode, character["id"] if character else None, scenes[0][:80])
+
+    def cancel(self, b):
+        self.jobs.cancel(b.get("id"))
+        return {}
+
+    def star(self, b):
+        with self.store.lock:
+            img = self.store.image(b.get("id"))
+            img["star"] = not img["star"]
+            self.store.save()
+        return {}
+
+    def delete_image(self, b):
+        with self.store.lock:
+            img = self.store.image(b.get("id"))
+            for c in self.store.db["characters"]:
+                if c.get("cover") == img["file"]:
+                    c["cover"] = None
+            self.store.db["images"].remove(img)
+            self.store.save()
+        try:
+            os.remove(os.path.join(IMAGES, img["file"]))
+        except OSError:
+            pass
+        return {}
+
+    def save_specs(self, b):
+        """Empty body: go back to what was detected."""
+        with self.store.lock:
+            settings = self.store.db["settings"]
+            if b.get("reset"):
+                settings["detected"] = detect_specs()
+                settings["specs"] = dict(settings["detected"])
+            else:
+                try:
+                    vram, ram = int(b.get("vram")), int(b.get("ram"))
+                except (TypeError, ValueError):
+                    raise UserError("VRAM and RAM must be numbers in GB.")
+                if not (0 <= vram <= 512 and 0 <= ram <= 4096):
+                    raise UserError("These numbers look wrong.")
+                settings["specs"] = {"gpu": clean_text(b.get("gpu"), 80), "vram": vram, "ram": ram}
+            self.store.db["timings"] = {}
+            self.store.save()
+        return {}
+
+    def download(self, b):
+        self.downloads.start(b.get("model"))
+        return {}
+
+    def open_folder(self, _):
+        if sys.platform == "win32":
+            os.startfile(IMAGES)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", IMAGES])
+        return {}
+
+
+GET = {"/api/state": "state", "/api/engine": "engine"}
+POST = {"/api/" + n.replace("_", "-"): n for n in (
+    "save_character", "delete_character", "set_cover", "generate", "cancel", "star", "delete_image",
+    "save_specs", "download", "open_folder")}
+
+
+def make_handler(app, port):
+    allowed = {"127.0.0.1:%d" % port, "localhost:%d" % port}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, data, ctype="application/json; charset=utf-8", cache="no-store"):
+            if not isinstance(data, bytes):
+                data = json.dumps(data, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def trusted(self):
+            # Stops other websites open in the browser from driving this app.
+            origin = self.headers.get("Origin")
+            return self.headers.get("Host") in allowed and (not origin or urlparse(origin).netloc in allowed)
+
+        def call(self, name, body):
+            try:
+                self.reply(200, getattr(app, name)(body))
+            except Exception as err:
+                self.reply(400, {"error": explain(err)})
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if not self.trusted():
+                return self.reply(403, {"error": "forbidden"})
+            if path in GET:
+                return self.call(GET[path], {})
+            if path == "/":
+                with open(os.path.join(ROOT, "index.html"), "rb") as f:
+                    return self.reply(200, f.read(), "text/html; charset=utf-8")
+            m = re.fullmatch(r"/images/([0-9a-f]{32}\.(?:png|jpg|webp))", path)
+            if m and os.path.exists(os.path.join(IMAGES, m.group(1))):
+                with open(os.path.join(IMAGES, m.group(1)), "rb") as f:
+                    return self.reply(200, f.read(), mime(m.group(1)), "max-age=31536000, immutable")
+            self.reply(404, {"error": "not found"})
+
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            if size > 1000000:
+                self.close_connection = True
+                return self.reply(413, {"error": "too large"})
+            raw = self.rfile.read(size)
+            if not self.trusted() or "application/json" not in (self.headers.get("Content-Type") or ""):
+                return self.reply(403, {"error": "forbidden"})
+            if self.path not in POST:
+                return self.reply(404, {"error": "not found"})
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                return self.reply(400, {"error": "bad json"})
+            self.call(POST[self.path], body)
+
+    return Handler
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", type=int, default=7860)
+    p.add_argument("--swarm-port", type=int, default=7801)
+    p.add_argument("--open", action="store_true", help="open the browser")
+    a = p.parse_args()
+    server = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(App("127.0.0.1", a.swarm_port), a.port))
+    url = "http://127.0.0.1:%d" % a.port
+    print("Soul is running: " + url)
+    print("Keep this window open. Close it to stop the app.")
+    if a.open:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
