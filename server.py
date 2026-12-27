@@ -7,6 +7,7 @@ Everything is stored in ./data next to this file. Listens on 127.0.0.1 only.
 import argparse
 import base64
 import ctypes
+import hashlib
 import http.client
 import json
 import os
@@ -27,6 +28,7 @@ from urllib.parse import quote, unquote, urlparse
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(ROOT, "data")
 IMAGES = os.path.join(DATA, "images")
+REFS = os.path.join(DATA, "refs")
 DB_FILE = os.path.join(DATA, "soul.json")
 HF = "https://huggingface.co/"
 
@@ -40,6 +42,16 @@ MODELS = {
                     "note": "Smaller file for RTX 50 cards with less than 12 GB.",
                     "url": KREA + "krea2_turbo_nvfp4.safetensors"},
 }
+# Editing from a picture needs this LoRA, plus the Krea2Edit extension in SwarmUI.
+EDIT = "krea2_edit"
+EDIT_LORA = {"title": "Krea 2 Identity Edit v1.2 (LoRA)", "file": "krea2_identity_edit_v1_2", "gb": None,
+             "type": "LoRA", "note": "Needed only for reference images.",
+             "url": HF + "conradlocke/krea2-identity-edit/resolve/main/krea2_identity_edit_v1_2.safetensors"}
+FILES = dict(MODELS, **{EDIT: EDIT_LORA})
+# How closely to follow the picture: (attention on the reference, pixels shown to the text encoder).
+# "balanced" is the node pack's own preset. Above about 10 the first number stops edits from happening.
+LIKENESS = {"loose": (1.0, 512), "balanced": (4.0, 768), "close": (6.0, 1024)}
+REF_NAME = re.compile(r"(images)/([0-9a-f]{32}\.(?:png|jpg|webp))|(refs)/([0-9a-f]{32}_(\d{1,5})x(\d{1,5})\.jpg)")
 MODES = ("quality", "speed")
 ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "4:3": (4, 3), "2:3": (2, 3), "9:16": (9, 16), "16:9": (16, 9)}
 # Base text for each look, then the camera and light used when those are left on Auto.
@@ -176,11 +188,17 @@ def make_plan(specs):
             "quality": {"side": side, "steps": 12, "upscale": upscale}}
 
 
-def dimensions(side, aspect):
-    """Keep the pixel count of side*side, in the asked shape, in multiples of 32."""
-    if aspect not in ASPECTS:
+def dimensions(side, aspect, shape=None):
+    """Keep the pixel count of side*side, in the asked shape, in multiples of 32.
+
+    The aspect "ref" takes its shape from the first reference image, given as (width, height)."""
+    if aspect == "ref" and shape:
+        ratio = max(0.4, min(2.5, shape[0] / shape[1]))
+        w, h = ratio, 1
+    elif aspect in ASPECTS:
+        w, h = ASPECTS[aspect]
+    else:
         raise UserError("Unknown aspect ratio.")
-    w, h = ASPECTS[aspect]
     scale = (side * side / (w * h)) ** 0.5
     return tuple(max(256, int(round(v * scale / 32)) * 32) for v in (w, h))
 
@@ -231,6 +249,7 @@ def build_prompt(traits, scene, look, locked, camera, light):
 class Store:
     def __init__(self):
         os.makedirs(IMAGES, exist_ok=True)
+        os.makedirs(REFS, exist_ok=True)
         self.lock = threading.RLock()
         self.db = {"characters": [], "images": [], "timings": {}, "settings": {"specs": None, "detected": None}}
         if os.path.exists(DB_FILE):
@@ -259,6 +278,20 @@ class Store:
             if i["id"] == iid:
                 return i
         raise UserError("Image not found.")
+
+    def reference(self, name):
+        """Check a reference like "images/x.png" or "refs/x_640x480.jpg" and return its (width, height)."""
+        m = REF_NAME.fullmatch(str(name))
+        if not m or not os.path.exists(os.path.join(DATA, *str(name).split("/"))):
+            raise UserError("The reference image was not found. Add it again.")
+        if m.group(3):
+            size = int(m.group(5)), int(m.group(6))
+        else:
+            img = self.image(m.group(2).split(".")[0])
+            size = img["width"], img["height"]
+        if min(size) < 1:
+            raise UserError("The reference image was not found. Add it again.")
+        return size
 
 
 def mime(name):
@@ -351,6 +384,7 @@ class WebSocket:
 class Swarm:
     def __init__(self, host, port):
         self.host, self.port, self.session = host, port, None
+        self.method = (None, None)  # (session it was read in, result of edit_method)
 
     def post(self, route, body=None, timeout=15):
         for attempt in (0, 1):
@@ -422,6 +456,22 @@ class Swarm:
         have = {norm(f["name"]): f["name"] for f in files}
         return {k: have[norm(m["file"])] for k, m in MODELS.items() if norm(m["file"]) in have}
 
+    def edit_lora(self):
+        """Name of the installed Identity Edit LoRA, or None."""
+        files = self.post("ListModels", {"path": "", "depth": 10, "subtype": "LoRA",
+                                         "allowRemote": False}).get("files", [])
+        return next((f["name"] for f in files if norm(f["name"]) == norm(EDIT_LORA["file"])), None)
+
+    def edit_method(self):
+        """How this SwarmUI can use reference images: the Krea2Edit extension, its own simpler way, or None."""
+        session = self.ensure_session()
+        if self.method[0] != session:
+            have = {p["id"] for p in self.post("ListT2IParams", timeout=60).get("list", [])}
+            found = ("extension" if "kreaeditgroundingresolution" in have else
+                     "native" if "enablereferencelatents" in have else None)
+            self.method = (self.session, found)
+        return self.method[1]
+
 
 def norm(name):
     base = re.sub(r"\.(safetensors|gguf|sft)$", "", name.replace("\\", "/").split("/")[-1].lower())
@@ -433,6 +483,9 @@ def explain(err):
     if isinstance(err, (ConnectionRefusedError, socket.timeout, TimeoutError)):
         return "The engine (SwarmUI) is not answering. Check that it is running, then try again."
     text = str(err)
+    if "Krea2Edit" in text and re.search(r"not exist|not found|missing", text, re.I):
+        return ("ComfyUI does not have the Krea2Edit nodes yet. Close SwarmUI and start it again so it can "
+                "install them, then try again.")
     if re.search(r"out of memory|OutOfMemory|allocat|paging file", text, re.I):
         return "Not enough memory for this mode. Try Speed, or lower the VRAM value in Setup. Engine message: " + text[:300]
     if isinstance(err, UserError):
@@ -494,11 +547,18 @@ class Jobs:
         names = self.swarm.installed()
         if key not in names:
             raise UserError("%s is not installed yet. Download it from the Setup page." % MODELS[key]["title"])
-        width, height = dimensions(cfg["side"], item["aspect"])
+        refs = item["refs"]
+        # The edit LoRA works up to about 2 megapixels, and the enlarging pass reloads the model without
+        # the reference, which changes the face. So pictures made from a reference skip that pass.
+        side = 1024 if len(refs) > 1 else cfg["side"]
+        upscale = 1 if refs else cfg["upscale"]
+        width, height = dimensions(side, item["aspect"], item["shape"])
         body = {"images": item["count"], "prompt": item["prompt"], "model": names[key], "width": width,
                 "height": height, "seed": item["seed"], "steps": cfg["steps"], "cfgscale": 1}
-        if cfg["upscale"] > 1:
-            body.update(refinerupscale=cfg["upscale"], refinercontrolpercentage=0.3)
+        if upscale > 1:
+            body.update(refinerupscale=upscale, refinercontrolpercentage=0.3)
+        if refs:
+            body.update(self.edit_body(refs, item["likeness"]))
         last, got = time.time(), 0
         for msg in self.swarm.stream("GenerateText2ImageWS", body):
             if "gen_progress" in msg:
@@ -520,11 +580,12 @@ class Jobs:
                         "scene": item["scene"], "traits": item["traits"], "look": item["look"],
                         "camera": item["camera"], "light": item["light"], "mode": job["mode"],
                         "seed": item["seed"] + got,
-                        "width": int(width * cfg["upscale"]), "height": int(height * cfg["upscale"]),
+                        "width": int(width * upscale), "height": int(height * upscale),
+                        "refs": refs, "likeness": item["likeness"],
                         "created": int(now), "star": False})
                     # The first image also pays for loading the model, so only later ones measure speed.
                     if got or job["done"]:
-                        t = store.db["timings"].setdefault(job["mode"], [])
+                        t = store.db["timings"].setdefault(job["mode"] + ("_ref" if refs else ""), [])
                         t.append(round(now - last, 1))
                         del t[:-10]
                     store.save()
@@ -534,13 +595,34 @@ class Jobs:
         if not got and not job["_cancel"]:
             raise UserError("The engine finished without an image. See the SwarmUI window for details.")
 
+    def edit_body(self, refs, likeness):
+        """SwarmUI parameters that make the picture from the reference images."""
+        lora, method = self.swarm.edit_lora(), self.swarm.edit_method()
+        if not lora:
+            raise UserError("%s is not installed yet. Download it from the Setup page." % EDIT_LORA["title"])
+        if not method:
+            raise UserError("SwarmUI needs the Krea2Edit extension for reference images.")
+        pictures = []
+        for name in refs:
+            self.store.reference(name)
+            with open(os.path.join(DATA, *name.split("/")), "rb") as f:
+                pictures.append("data:%s;base64,%s" % (mime(name), base64.b64encode(f.read()).decode()))
+        body = {"promptimages": "\n|||\n".join(pictures), "loras": lora, "loraweights": "1"}
+        boost, grounding = LIKENESS[likeness]
+        if method == "extension":
+            # SwarmUI drops digits from parameter names, so "Krea2Edit Ref Boost" is "kreaeditrefboost".
+            body.update(kreaeditgroundingresolution=grounding, kreaeditfitmode="fit", kreaeditrefboost=boost)
+        else:
+            body.update(enablereferencelatents="index")
+        return body
+
 
 class Downloads:
     def __init__(self, swarm):
         self.swarm, self.state, self.lock = swarm, {}, threading.Lock()
 
     def start(self, key):
-        if key not in MODELS:
+        if key not in FILES:
             raise UserError("Unknown model.")
         with self.lock:
             if self.state.get(key, {}).get("status") == "running":
@@ -549,11 +631,11 @@ class Downloads:
         threading.Thread(target=self.run, args=(key,), daemon=True).start()
 
     def run(self, key):
-        m, st = MODELS[key], self.state[key]
+        m, st = FILES[key], self.state[key]
         try:
             ok = False
             for msg in self.swarm.stream("DoModelDownloadWS",
-                                         {"url": m["url"], "type": "Diffusion-Models", "name": m["file"]}):
+                                         {"url": m["url"], "type": m.get("type", "Diffusion-Models"), "name": m["file"]}):
                 if "current_percent" in msg:
                     st["percent"], st["speed"] = msg["current_percent"], msg.get("per_second", 0)
                 ok = ok or bool(msg.get("success"))
@@ -588,10 +670,14 @@ class App:
 
     def engine(self, _):
         out = {"online": False, "backend": None, "installed": [], "downloads": self.downloads.state,
-               "models": {k: {f: m[f] for f in ("title", "gb", "note")} for k, m in MODELS.items()}}
+               "edit_method": None,
+               "models": {k: {f: m[f] for f in ("title", "gb", "note")} for k, m in FILES.items()}}
         try:
             status = self.swarm.post("GetCurrentStatus", timeout=5)
             out.update(online=True, backend=status.get("backend_status"), installed=list(self.swarm.installed()))
+            if self.swarm.edit_lora():
+                out["installed"].append(EDIT)
+            out["edit_method"] = self.swarm.edit_method()
         except (OSError, UserError, ValueError, http.client.HTTPException) as err:
             out["error"] = explain(err)
         return out
@@ -633,6 +719,20 @@ class App:
             self.store.save()
             return c
 
+    def upload(self, b):
+        """Keep a reference image. The page sends it as a JPEG that is already turned upright and scaled."""
+        try:
+            data = base64.b64decode(str(b.get("data", "")).split(",", 1)[-1], validate=True)
+            w, h = int(b.get("width")), int(b.get("height"))
+        except (TypeError, ValueError):
+            raise UserError("This image could not be read.")
+        if data[:3] != b"\xff\xd8\xff" or not (0 < w <= 4096 and 0 < h <= 4096):
+            raise UserError("This image could not be read.")
+        name = "%s_%dx%d.jpg" % (hashlib.sha256(data).hexdigest()[:32], w, h)
+        with open(os.path.join(REFS, name), "wb") as f:
+            f.write(data)
+        return {"ref": "refs/" + name}
+
     def generate(self, b):
         character = self.store.character(b["character"]) if b.get("character") else None
         mode, look, aspect, locked = b.get("mode"), b.get("look", "photo"), b.get("aspect", "1:1"), bool(b.get("locked"))
@@ -641,7 +741,14 @@ class App:
         camera, light = b.get("camera") or "auto", b.get("light") or "auto"
         if camera not in ("auto", *CAMERAS) or light not in ("auto", *LIGHTS):
             raise UserError("Unknown camera or light.")
-        dimensions(1024, aspect)
+        refs, likeness = b.get("refs") or [], b.get("likeness") or "balanced"
+        if not isinstance(refs, list) or len(refs) > 2 or likeness not in LIKENESS:
+            raise UserError("Use one or two reference images.")
+        shapes = [self.store.reference(r) for r in refs]
+        shape = shapes[0] if refs else None
+        if refs:
+            look = "none"  # The picture sets the style. Look text would fight with it.
+        dimensions(1024, aspect, shape)
         try:
             count = max(1, min(8, int(b.get("count", 1))))
         except (TypeError, ValueError):
@@ -653,7 +760,7 @@ class App:
         if not scenes:
             raise UserError("Write a prompt first.")
         traits = None
-        if character:
+        if character and not refs:  # A reference already shows the person.
             traits = character["traits"] if locked else clean_traits(b.get("traits") or character["traits"])
         items = []
         for scene in scenes:
@@ -665,6 +772,7 @@ class App:
                 seed = character["seed"] + used
             items.append({"count": count, "aspect": aspect, "seed": seed, "scene": scene, "traits": traits,
                           "look": look, "camera": camera, "light": light,
+                          "refs": refs, "likeness": likeness if refs else None, "shape": shape,
                           "prompt": build_prompt(traits, scene, look, locked, camera, light)})
         return self.jobs.add(items, mode, character["id"] if character else None, scenes[0][:80])
 
@@ -726,7 +834,7 @@ class App:
 
 GET = {"/api/state": "state", "/api/engine": "engine"}
 POST = {"/api/" + n.replace("_", "-"): n for n in (
-    "save_character", "delete_character", "set_cover", "generate", "cancel", "star", "delete_image",
+    "upload", "save_character", "delete_character", "set_cover", "generate", "cancel", "star", "delete_image",
     "save_specs", "download", "open_folder")}
 
 
@@ -770,15 +878,15 @@ def make_handler(app, port):
             if path == "/":
                 with open(os.path.join(ROOT, "index.html"), "rb") as f:
                     return self.reply(200, f.read(), "text/html; charset=utf-8")
-            m = re.fullmatch(r"/images/([0-9a-f]{32}\.(?:png|jpg|webp))", path)
-            if m and os.path.exists(os.path.join(IMAGES, m.group(1))):
-                with open(os.path.join(IMAGES, m.group(1)), "rb") as f:
-                    return self.reply(200, f.read(), mime(m.group(1)), "max-age=31536000, immutable")
+            file = os.path.join(DATA, *path[1:].split("/"))
+            if REF_NAME.fullmatch(path[1:]) and os.path.exists(file):
+                with open(file, "rb") as f:
+                    return self.reply(200, f.read(), mime(path), "max-age=31536000, immutable")
             self.reply(404, {"error": "not found"})
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length") or 0)
-            if size > 1000000:
+            if size > (20000000 if self.path == "/api/upload" else 1000000):
                 self.close_connection = True
                 return self.reply(413, {"error": "too large"})
             raw = self.rfile.read(size)
