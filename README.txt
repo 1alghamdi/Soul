@@ -12,13 +12,18 @@ Run "2 - Start Soul.bat". It starts the engine too. Close both windows to stop.
 
 REFERENCE IMAGES
 Edit a picture or keep the same person in a new one. Krea 2 needs two extras:
-1. The Identity Edit LoRA. Download it in Setup, or put
-   krea2_identity_edit_v1_2.safetensors in SwarmUI's Models\Lora folder.
+1. An edit LoRA. Download it in Setup. Identity Edit V2 is for people, General Edit V2
+   is for changing pictures, and v1.2 is the older one that does both.
 2. The Krea2Edit extension, in SwarmUI\src\Extensions\Krea2Edit:
    https://github.com/Tim-Dude/Krea2Edit
    Restart SwarmUI after adding it. It builds the extension by itself.
 In Create, add an image and write what should change.
 A second image puts that person into the first one.
+
+CHARACTERS
+Give a character a photo and every picture keeps that face. No photo? Save the
+character, press Create portraits, open the best one and press Use as photo.
+Add a reference image as well to place the character inside it.
 
 YOUR FILES
 data\images     every image you make

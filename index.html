@@ -60,7 +60,7 @@ progress{width:100%;height:7px;accent-color:var(--mark);display:block;margin:6px
 dialog{margin:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:22px;max-width:min(1100px,94vw);max-height:94vh}
 dialog::backdrop{background:rgba(15,15,16,.8)}
 #view{width:1100px}.viewer{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:20px}.viewer img{width:100%;max-height:82vh;object-fit:contain;background:var(--well)}
-.acts{display:grid;gap:8px;align-content:start}#edit{width:640px}
+.acts{display:grid;gap:8px;align-content:start}#edit{width:640px}.nav{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 #toast{position:fixed;bottom:22px;left:22px;background:var(--text);color:#222;padding:11px 18px;border-radius:8px;max-width:min(460px,90vw);opacity:0;pointer-events:none;transition:opacity .2s;z-index:9}#toast.show{opacity:1}
 [hidden]{display:none!important}
 @media(max-width:900px){.studio,.viewer{grid-template-columns:minmax(0,1fr)}main{padding:16px}header{padding:10px 16px}}
@@ -76,7 +76,9 @@ dialog::backdrop{background:rgba(15,15,16,.8)}
     <div class="controls">
       <div class="field"><span class="label">Character</span><div class="strip" id="faces"></div></div>
       <div id="charbox" hidden>
-        <label class="check"><input type="checkbox" id="lock"> Lock character</label>
+        <label class="check" id="photorow"><input type="checkbox" id="usephoto" checked> Use the character's photo</label>
+        <div id="nophoto"></div>
+        <label class="check" id="lockrow"><input type="checkbox" id="lock"> Lock character</label>
         <p class="hint" id="lockhint" style="margin:0 0 12px"></p>
         <details id="tweak"><summary>Details for this image</summary><div class="traits" id="tfields"></div></details>
       </div>
@@ -120,7 +122,9 @@ dialog::backdrop{background:rgba(15,15,16,.8)}
 </main>
 <dialog id="view"><div class="viewer"><img id="vimg" alt=""><div class="acts"><p id="vtext" dir="auto" style="overflow-wrap:anywhere;max-height:200px;overflow:auto"></p><p class="hint" id="vmeta"></p><div class="row" id="vrefs"></div><div id="vacts" class="acts"></div></div></div></dialog>
 <dialog id="edit"><form id="eform"><h2 id="etitle"></h2><div class="field"><label for="ename">Name</label><input type="text" id="ename" dir="auto" maxlength="60" required></div>
-  <div class="traits" id="efields" style="margin-bottom:18px"></div>
+  <div class="field"><span class="label" id="ephotol">Photo of the face (recommended)</span><div class="refs" id="ephoto" role="group" aria-labelledby="ephotol"></div><input type="file" id="ephotofile" accept="image/*" hidden>
+    <p class="hint">Sent with every picture, so the face stays the same. Use a sharp, well lit photo with one person looking at the camera. No photo yet? Save the character, then press Create portraits and pick the best one.</p></div>
+  <details id="edetails"><summary>Written details</summary><p class="hint" style="margin:0 0 10px">Used when there is no photo. With a photo, only the last two are used.</p><div class="traits" id="efields" style="margin-bottom:18px"></div></details>
   <div class="row"><button class="go">Save character</button><button type="button" id="ecancel">Cancel</button></div></form></dialog>
 <div id="toast" role="alert"></div>
 <script>
@@ -145,16 +149,19 @@ function fields(box,pre,vals){$(box).replaceChildren(...Object.entries(T).map(([
 const read=pre=>Object.fromEntries(Object.keys(T).map(k=>[k,$("#"+pre+k).value]));
 const summary=t=>[t.age&&t.age+" years",t.eyes&&t.eyes+" eyes",t.hair&&t.hair+" hair",t.skin&&t.skin+" skin",t.build].filter(Boolean).join(", ");
 function tab(name){for(const b of document.querySelectorAll("nav button")){const on=b.dataset.tab===name;on?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current");$("#"+b.dataset.tab).hidden=!on}}
-function choose(id){who=id;const c=person(id);if(c)fields("#tfields","t-",c.traits);locked();draw()}
+const face=c=>c?.photo?url(c.photo):c?.cover?src(c.cover):null;
+const usesPhoto=()=>!!person(who)?.photo&&$("#usephoto").checked&&refs.length<2,nrefs=()=>refs.length+usesPhoto();
+function choose(id){who=id;const c=person(id);if(c)fields("#tfields","t-",c.traits);locked();draw();camOff()}
 function locked(){const on=$("#lock").checked;$("#lockhint").textContent=on?"The prompt only changes pose, action, clothes and place.":"You can change the details below, or describe bigger changes in the prompt.";
   document.querySelectorAll("#tfields input").forEach(i=>i.disabled=on);if(on&&person(who))for(const k in T)$("#t-"+k).value=person(who).traits[k]||"";$("#tweak").open=!on}
-function drawFaces(){const mk=c=>el("button",{className:"face",ariaPressed:String(who===(c?.id??null)),title:c?.name||"No character",onclick:()=>choose(c?.id??null)},c?.cover?el("img",{src:src(c.cover),alt:""}):el("div",{className:"blank"},c?c.name[0]:"∅"),el("span",{dir:"auto"},c?.name||"None"));
+function drawFaces(){const mk=c=>el("button",{className:"face",ariaPressed:String(who===(c?.id??null)),title:c?.name||"No character",onclick:()=>choose(c?.id??null)},face(c)?el("img",{src:face(c),alt:""}):el("div",{className:"blank"},c?c.name[0]:"∅"),el("span",{dir:"auto"},c?.name||"None"));
   $("#faces").replaceChildren(mk(null),...S.characters.map(mk))}
 const total=()=>{const p=$("#prompt").value,n=$("#split").checked?p.split("\n").filter(s=>s.trim()).length:+!!p.trim();return n*(+$("#count").value||1)};
-const size=m=>refs.length?(refs.length>1?1024:S.plan[m].side):Math.round(S.plan[m].side*S.plan[m].upscale),timing=m=>S.timings[m+(refs.length?"_ref":"")];
+const full=m=>Math.round(S.plan[m].side*S.plan[m].upscale),size=m=>nrefs()?(nrefs()>1?1024:S.plan[m].side):full(m),timing=m=>S.timings[m+(nrefs()?"_ref":"")];
+const canRef=()=>(usesPhoto()||refs.length>1?["identity_v2","krea2_edit"]:["general_v2","krea2_edit","identity_v2"]).some(k=>E.installed.includes(k));
 function drawModes(){if(!S.plan)return;
   $("#modes").replaceChildren(...["quality","speed"].map(k=>el("button",{className:"mode",ariaPressed:String(k===mode),onclick(){mode=k;drawModes()}},el("b",{},k==="quality"?"Quality":"Speed"),el("small",{},size(k)+" px"),el("small",{},timing(k)?"about "+secs(timing(k))+" each":"not timed yet"))));
-  const n=total(),b=$("#run"),missing=E?.online&&!E.installed.includes(S.plan.model);b.textContent=n>1?`Create ${n} images`:"Create image";const noedit=E?.online&&refs.length&&(!E.edit_method?"SwarmUI needs the Krea2Edit extension to use a reference image.":!E.installed.includes("krea2_edit")?"Reference images need the Identity Edit LoRA. ":"");b.disabled=busy||uploading||!n||!E?.online||missing||!!noedit;
+  const n=total(),b=$("#run"),missing=E?.online&&!E.installed.includes(S.plan.model);b.textContent=n>1?`Create ${n} images`:"Create image";const noedit=E?.online&&nrefs()&&(!E.edit_method?"SwarmUI needs the Krea2Edit extension to use a reference image.":!canRef()?"Reference images need the Identity Edit LoRA. ":"");b.disabled=busy||uploading||!n||!E?.online||missing||!!noedit;
   $("#need").replaceChildren(...(!E?.online?["The engine is not running. Create turns on when it connects."]:missing?["The image model is not installed. ",el("button",{onclick(){tab("setup")}},"Go to Setup")]:noedit?[noedit,E.edit_method?el("button",{onclick(){tab("setup")}},"Go to Setup"):null].filter(Boolean):[]))}
 // ---- reference images: first the picture to change, then optionally a person to put into it
 let refs=[],slot=0,uploading=false;
@@ -163,45 +170,58 @@ function setRefs(list){refs=list.slice(0,2);const a=$("#aspect"),same=a.querySel
   if(refs.length&&!same){a.prepend(el("option",{value:"ref"},"Same as reference"));a.value="ref"}
   if(!refs.length&&same){const was=a.value;same.remove();if(was==="ref"){a.selectedIndex=0;try{pick("aspect",localStorage["soul-aspect"])}catch{}}}
   drawRefs();camOff();drawModes()}
-function drawRefs(){const c=person(who),two=refs.length>1,cover=c?.cover&&"images/"+c.cover;
+function drawRefs(){const c=person(who),up=usesPhoto(),two=refs.length>1||up&&refs.length;
   const add=(n,t)=>el("div",{className:"ref"},el("button",{className:"add",disabled:uploading,onclick(){slot=n;$("#reffile").click()}},uploading?"Adding…":t));
   $("#refs").replaceChildren(...refs.map((r,n)=>{const name=two?["Scene","Person"][n]:"Reference";return el("div",{className:"ref"},el("img",{src:url(r),alt:name}),el("div",{className:"cap"},name,el("button",{ariaLabel:"Remove "+name.toLowerCase(),onclick:()=>setRefs(refs.filter((_,i)=>i!==n))},"✕")))}),
-    ...(refs.length<2?[add(refs.length,refs.length?"Add a person to put in it":"Choose, drop or paste an image")]:[]),
-    ...(cover&&refs.length<2&&!refs.includes(cover)?[el("div",{className:"ref"},el("button",{className:"add",onclick:()=>setRefs([...refs,cover])},"Use the cover of "+c.name))]:[]));
-  $("#refopts").hidden=!refs.length;$("#charbox").hidden=!c||!!refs.length;
-  $("#refhint").textContent=!refs.length?"":two?"The person in the second image is placed into the first.":c?"The person comes from the image, not from the character details. Results are saved under "+c.name+".":"";
-  $("#plabel").textContent=refs.length?"What should change?":"Prompt";
-  $("#prompt").placeholder=two?"Place this person at the cafe table, holding a coffee":refs.length?"Change the jacket to a red raincoat":"Training in an old boxing gym, gray hoodie, early morning light"}
-async function addRef(file,n=refs.length){if(!file||uploading)return;if(n>1)return toast("Two reference images at most. Remove one first.");
+    ...(refs.length<(up?1:2)?[add(refs.length,up?"Add a place to put "+c.name+" in":refs.length?"Add a person to put in it":"Choose, drop or paste an image")]:[]),
+    ...(up?[el("div",{className:"ref"},el("img",{src:url(c.photo),alt:"Photo of "+c.name}),el("div",{className:"cap"},c.name))]:[]));
+  $("#refopts").hidden=!nrefs();$("#charbox").hidden=!c;$("#photorow").hidden=!c?.photo||refs.length>1;
+  // Written details only matter when no picture shows the person.
+  $("#lockrow").hidden=$("#lockhint").hidden=$("#tweak").hidden=!!nrefs();
+  $("#nophoto").replaceChildren(...(c&&!c.photo?[el("p",{className:"hint",style:"margin:0 0 8px"},"This character has no photo, so the face changes between pictures."),el("div",{className:"row",style:"margin-bottom:10px"},c.cover?el("button",{onclick:()=>setPhoto(c,"images/"+c.cover)},"Use the cover as photo"):null,el("button",{onclick:()=>portraits(c)},"Create portraits"))]:[]));
+  $("#refhint").textContent=up?(refs.length?c.name+" is placed into the picture.":"The face comes from the photo. Describe the place, pose and clothes."):!refs.length?"":refs.length>1?"The person in the second image is placed into the first.":c?"The person comes from the image. Results are saved under "+c.name+".":"";
+  $("#plabel").textContent=refs.length&&!up?"What should change?":"Prompt";
+  $("#prompt").placeholder=two?"Sitting at the cafe table, holding a coffee":refs.length?"Change the jacket to a red raincoat":up?"Walking in the old town at sunset, black leather jacket, white t-shirt":"Training in an old boxing gym, gray hoodie, early morning light"}
+const setPhoto=(c,photo)=>act("set-photo",{id:c.id,photo},"Photo set. "+c.name+" keeps this face from now on.").then(r=>{if(r)camOff();return r});
+async function portraits(c){tab("studio");choose(c.id);
+  await act("generate",{character:c.id,photo:false,locked:true,mode:"quality",look:"studio",aspect:"3:4",count:4,prompt:"Head and shoulders portrait, facing the camera, relaxed neutral expression, eyes open, plain dark t-shirt, plain light gray background, the whole face in focus"},"Creating 4 portraits. Open the best one and press Use as photo of "+c.name+".")}
+// Redrawing turns phone photos upright, drops their location data and keeps the file small.
+async function sendImage(file){let bmp;try{bmp=await createImageBitmap(file)}catch{throw Error("This image could not be read. Use a JPG, PNG or WebP file.")}
+  const k=Math.min(1,2048/Math.max(bmp.width,bmp.height)),cv=el("canvas",{width:Math.max(1,Math.round(bmp.width*k)),height:Math.max(1,Math.round(bmp.height*k))}),g=cv.getContext("2d");
+  g.fillStyle="#fff";g.fillRect(0,0,cv.width,cv.height);g.imageSmoothingQuality="high";g.drawImage(bmp,0,0,cv.width,cv.height);
+  return(await api("upload",{data:cv.toDataURL("image/jpeg",.95),width:cv.width,height:cv.height})).ref}
+async function addRef(file,n=refs.length){if(!file||uploading)return;if(n>=(usesPhoto()?1:2))return toast(usesPhoto()?"Remove the current image first.":"Two reference images at most. Remove one first.");
   uploading=true;drawRefs();drawModes();
-  try{let bmp;try{bmp=await createImageBitmap(file)}catch{throw Error("This image could not be read. Use a JPG, PNG or WebP file.")}
-    // Redrawing turns phone photos upright, drops their location data and keeps the file small.
-    const k=Math.min(1,2048/Math.max(bmp.width,bmp.height)),cv=el("canvas",{width:Math.max(1,Math.round(bmp.width*k)),height:Math.max(1,Math.round(bmp.height*k))}),g=cv.getContext("2d");
-    g.fillStyle="#fff";g.fillRect(0,0,cv.width,cv.height);g.imageSmoothingQuality="high";g.drawImage(bmp,0,0,cv.width,cv.height);
-    const d=await api("upload",{data:cv.toDataURL("image/jpeg",.95),width:cv.width,height:cv.height});refs=[...refs.slice(0,n),d.ref]}
-  catch(e){toast(e.message)}uploading=false;setRefs(refs)}
+  try{const ref=await sendImage(file);refs=[...refs.slice(0,n),ref]}catch(e){toast(e.message)}uploading=false;setRefs(refs)}
 function drawJobs(){const name={queued:"Waiting",running:"Creating"};
   $("#jobs").replaceChildren(...S.jobs.filter(j=>j.status!=="done"&&j.status!=="cancelled").map(j=>el("div",{className:"job"},j.preview?el("img",{src:j.preview,alt:"Preview"}):null,el("div",{},el("p",{dir:"auto"},j.title),j.status==="failed"?el("p",{className:"error"},j.error):el("div",{},el("progress",{max:j.total,value:j.done+j.progress}),el("small",{className:"hint"},`${name[j.status]}, ${j.done} of ${j.total}`))),j.status!=="failed"?el("button",{onclick:()=>act("cancel",{id:j.id})},"Cancel"):null)))}
 function drawGallery(){const f=$("#filter");f.replaceChildren(el("option",{value:"all"},"All"),el("option",{value:"star"},"Favorites"),...S.characters.map(c=>el("option",{value:c.id},c.name)));f.value=filter;if(!f.value)filter=f.value="all";
-  const list=S.images.filter(i=>filter==="all"||(filter==="star"?i.star:i.character===filter));
+  const list=shown();
   $("#gallery").replaceChildren(list.length?el("div",{className:"sheet"},...list.map(i=>el("div",{className:"shot"+(i.star?" star":"")},el("button",{onclick:()=>view(i.id),ariaLabel:"Open: "+i.scene},el("img",{src:src(i.file),alt:"",loading:"lazy",width:i.width,height:i.height,style:"height:auto"}))))):
     el("div",{className:"empty"},filter==="all"?"Your images appear here.":"No images here yet.",filter==="all"&&!S.characters.length?el("div",{},el("button",{onclick(){tab("people");openEdit()}},"Create your first character")):null))}
-function drawPeople(){$("#plist").replaceChildren(...(S.characters.length?S.characters.map(c=>el("article",{className:"person"},c.cover?el("img",{src:src(c.cover),alt:""}):el("div",{className:"blank"},c.name[0]),el("div",{},el("h2",{style:"margin:0",dir:"auto"},c.name),el("p",{dir:"auto"},summary(c.traits))),
-  el("div",{className:"row"},el("button",{className:"go",onclick(){$("#lock").checked=true;choose(c.id);tab("studio");$("#prompt").focus()}},"Use"),el("button",{onclick:()=>openEdit(c)},"Edit"),el("button",{className:"danger",onclick(){if(confirm(`Delete ${c.name}? Their images stay in the gallery.`))act("delete-character",{id:c.id})}},"Delete")))):
-  [el("div",{className:"empty",style:"grid-column:1/-1"},"Set age, eyes, hair, skin and build once. Pick the character later and every detail comes back.")]))}
+function drawPeople(){$("#plist").replaceChildren(...(S.characters.length?S.characters.map(c=>el("article",{className:"person"},face(c)?el("img",{src:face(c),alt:""}):el("div",{className:"blank"},c.name[0]),el("div",{},el("h2",{style:"margin:0",dir:"auto"},c.name),el("p",{dir:"auto"},c.photo?"Face kept from the photo.":summary(c.traits)),c.photo?null:el("p",{className:"hint"},"No photo yet, the face may change between pictures.")),
+  el("div",{className:"row"},el("button",{className:"go",onclick(){$("#lock").checked=$("#usephoto").checked=true;choose(c.id);tab("studio");$("#prompt").focus()}},"Use"),c.photo?null:el("button",{onclick:()=>portraits(c),disabled:!E?.online},"Create portraits"),el("button",{onclick:()=>openEdit(c)},"Edit"),el("button",{className:"danger",onclick(){if(confirm(`Delete ${c.name}? Their images stay in the gallery.`))act("delete-character",{id:c.id})}},"Delete")))):
+  [el("div",{className:"empty",style:"grid-column:1/-1"},"Give a character a photo, or describe a new face. Every picture you make with them keeps the same person.")]))}
 function drawSetup(){if(!S.plan)return;$("#warn").textContent=S.plan.warn;
-  $("#plan").replaceChildren(...["quality","speed"].map(k=>el("tr",{},el("td",{},el("b",{},k==="quality"?"Quality":"Speed")),el("td",{},size(k)+" px"),el("td",{},String(S.plan[k].steps)),el("td",{},S.timings[k]?secs(S.timings[k]):"Not timed yet"))));
+  $("#plan").replaceChildren(...["quality","speed"].map(k=>el("tr",{},el("td",{},el("b",{},k==="quality"?"Quality":"Speed")),el("td",{},full(k)+" px"),el("td",{},String(S.plan[k].steps)),el("td",{},S.timings[k]?secs(S.timings[k]):"Not timed yet"))));
   if(!E)return;$("#mlist").replaceChildren(...Object.entries(E.models).map(([k,m])=>{const d=E.downloads[k]||{},st=E.installed.includes(k)?"Installed":d.status==="running"?el("div",{style:"min-width:140px"},el("progress",{max:1,value:d.percent}),el("small",{},Math.round(d.percent*100)+"%, "+(d.speed/1048576).toFixed(1)+" MB/s")):el("div",{},el("button",{className:k===S.plan.model?"go":"",disabled:!E.online,onclick(){act("download",{model:k}).then(engine)}},d.status==="failed"?"Try again":"Download"),d.error?el("p",{className:"error"},d.error):null);
     return el("tr",{},el("td",{},el("b",{},m.title),el("p",{className:"hint",style:"margin:0"},(k===S.plan.model?"Used on this computer. ":"")+m.note)),el("td",{style:"white-space:nowrap"},m.gb?m.gb+" GB":""),el("td",{},st))}));
   $("#editway").textContent=!E.online?"":E.edit_method==="extension"?"Reference images: the Krea2Edit extension is active.":E.edit_method?"Reference images: using SwarmUI's built-in method. Install the Krea2Edit extension to control how closely the reference is followed.":"Reference images: SwarmUI needs the Krea2Edit extension."}
-function view(id){const i=byId(id);if(!i)return;$("#vimg").src=src(i.file);$("#vtext").textContent=i.scene;$("#vmeta").textContent=`${i.mode==="quality"?"Quality":"Speed"}, ${i.width}×${i.height}, seed ${i.seed}`+[label(S.cameras,i.camera),label(S.lights,i.light)].filter(Boolean).map(t=>", "+t).join("");
+const shown=()=>S.images.filter(i=>filter==="all"||(filter==="star"?i.star:i.character===filter));
+const beside=(id,d)=>{const l=shown(),n=l.findIndex(i=>i.id===id);return n<0?null:l[n+d]};
+function view(id){const i=byId(id);if(!i)return;viewing=id;$("#vimg").src=src(i.file);$("#vtext").textContent=i.scene;$("#vmeta").textContent=`${i.mode==="quality"?"Quality":"Speed"}, ${i.width}×${i.height}, seed ${i.seed}${i.lora&&E?.models[i.lora]?", "+E.models[i.lora].title:""}`+[label(S.cameras,i.camera),label(S.lights,i.light)].filter(Boolean).map(t=>", "+t).join("");
   $("#vrefs").replaceChildren(...(i.refs||[]).filter(refOk).map(r=>el("img",{src:url(r),alt:"Reference used",style:"width:72px;height:72px;object-fit:cover;border-radius:6px"})));
   const close=()=>$("#view").close(),b=(t,f,cls="")=>el("button",{className:cls,onclick:f},t),c=person(i.character);
-  $("#vacts").replaceChildren(...[c&&c.cover!==i.file?b("Set as character cover",async()=>{await act("set-cover",{image:id},"Cover set. New locked images start from this one's seed.");view(id)},"go"):null,
-    b(i.star?"Remove from favorites":"Add to favorites",async()=>{await act("star",{id});view(id)}),refs.length<2&&!refs.includes("images/"+i.file)?b(refs.length?"Add as the person":"Use as reference",()=>{setRefs([...refs,"images/"+i.file]);close();tab("studio");$("#prompt").focus()}):null,
-    b("Reuse prompt",()=>{$("#prompt").value=i.scene;const old=(i.refs||[]).filter(refOk);setRefs(old);if(old.length)pick("likeness",i.likeness);else pick("look",i.look);pick("camera",i.camera||"auto");pick("light",i.light||"auto");camOff();close();tab("studio");choose(c?c.id:null)}),
+  $("#vacts").replaceChildren(...[el("div",{className:"nav"},...[["Previous",-1],["Next",1]].map(([t,d])=>el("button",{disabled:!beside(id,d),onclick:()=>view(beside(id,d).id)},t))),
+    c&&c.photo!=="images/"+i.file?b("Use as photo of "+c.name,async()=>{if(c.photo&&!confirm(`Replace the photo of ${c.name}?`))return;await setPhoto(c,"images/"+i.file);view(id)},c.photo?"":"go"):null,
+    c?null:b("New character from this",()=>{close();openEdit(null,"images/"+i.file)}),
+    b(i.star?"Remove from favorites":"Add to favorites",async()=>{await act("star",{id});view(id)}),refs.length<(usesPhoto()?1:2)&&!refs.includes("images/"+i.file)?b(refs.length?"Add as the person":"Use as reference",()=>{setRefs([...refs,"images/"+i.file]);close();tab("studio");$("#prompt").focus()}):null,
+    b("Reuse prompt",()=>{$("#prompt").value=i.scene;const old=(i.photo&&c?.photo?i.refs.slice(0,-1):i.refs||[]).filter(refOk);$("#usephoto").checked=!!i.photo||!c;if(i.likeness)pick("likeness",i.likeness);pick("look",i.look);pick("camera",i.camera||"auto");pick("light",i.light||"auto");close();tab("studio");choose(c?c.id:null);setRefs(old)}),
     el("a",{href:src(i.file),download:"soul-"+id.slice(0,8)+"."+i.file.split(".").pop(),style:"color:var(--text);padding:6px 0"},"Save a copy"),b("Delete image",()=>{if(confirm("Delete this image for good?")){close();act("delete-image",{id})}},"danger"),b("Close",close)].filter(Boolean));if(!$("#view").open)$("#view").showModal()}
-function openEdit(c){editing=c?.id||null;$("#etitle").textContent=c?"Edit "+c.name:"New character";$("#ename").value=c?.name||"";fields("#efields","e-",c?.traits||DEF);$("#edit").showModal()}
+let ephoto=null,viewing=null;
+function drawPhoto(wait){$("#ephoto").replaceChildren(el("div",{className:"ref"},ephoto?el("img",{src:url(ephoto),alt:"Photo of the character"}):el("button",{type:"button",className:"add",disabled:!!wait,onclick:()=>$("#ephotofile").click()},wait?"Adding…":"Choose a photo"),
+  ephoto?el("div",{className:"cap"},"Photo",el("button",{type:"button",ariaLabel:"Remove photo",onclick(){ephoto=null;drawPhoto()}},"✕")):null));$("#eform .go").disabled=!!wait}
+function openEdit(c,photo){editing=c?.id||null;ephoto=c?.photo||photo||null;$("#etitle").textContent=c?"Edit "+c.name:"New character";$("#ename").value=c?.name||"";fields("#efields","e-",c?.traits||DEF);drawPhoto();$("#edetails").open=!ephoto;$("#edit").showModal()}
 function specs(){for(const k of["gpu","vram","ram"])$("#"+k).value=S.settings.specs?.[k]??""}
 function draw(){drawFaces();drawRefs();drawModes();drawJobs();drawGallery();drawPeople();drawSetup()}
 const PICKS=["look","camera","light","aspect"];
@@ -217,8 +237,13 @@ async function engine(){try{E=await api("engine")}catch{E=null}
   const n=$("#engine"),st=E?.backend,loading=st?.any_loading||["loading","some_loading"].includes(st?.status),bad=st?.class==="error";n.className=E?.online&&!bad?"on":"off";
   n.replaceChildren("Engine: ",el("b",{},!E?"Soul is closed":!E.online?"not running":bad?"problem, see the SwarmUI window":loading?"starting":"ready"));drawModes();drawSetup()}
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>tab(b.dataset.tab));
+try{$("#prompt").value=localStorage["soul-prompt"]||""}catch{}$("#prompt").addEventListener("input",()=>{try{localStorage["soul-prompt"]=$("#prompt").value}catch{}});
 $("#prompt").oninput=$("#count").oninput=$("#split").onchange=drawModes;$("#lock").checked=true;$("#lock").onchange=locked;
 for(const k of PICKS)$("#"+k).onchange=()=>{try{if($("#"+k).value!=="ref")localStorage["soul-"+k]=$("#"+k).value}catch{}camOff()};
+$("#ephotofile").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(!f)return;drawPhoto(true);try{ephoto=await sendImage(f)}catch(x){toast(x.message)}drawPhoto()};
+$("#usephoto").onchange=()=>{setRefs(refs);locked()};
+document.addEventListener("keydown",e=>{if($("#view").open&&(e.key==="ArrowLeft"||e.key==="ArrowRight")&&viewing){const n=beside(viewing,e.key==="ArrowLeft"?-1:1);if(n){e.preventDefault();view(n.id)}}
+  if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)&&document.activeElement===$("#prompt")&&!$("#run").disabled)$("#run").click()});
 $("#reffile").onchange=e=>{const f=e.target.files[0];e.target.value="";addRef(f,slot)};
 const hasFile=e=>[...e.dataTransfer?.types||[]].includes("Files");
 document.addEventListener("dragover",e=>{if(hasFile(e)){e.preventDefault();$("#refs").classList.add("drop")}});
@@ -228,8 +253,8 @@ document.addEventListener("paste",e=>{const f=[...e.clipboardData.files].find(f=
 $("#filter").onchange=e=>{filter=e.target.value;drawGallery()};$("#folder").onclick=()=>act("open-folder",{});$("#newp").onclick=()=>openEdit();$("#ecancel").onclick=()=>$("#edit").close();
 $("#specs").onsubmit=async e=>{e.preventDefault();await act("save-specs",{gpu:$("#gpu").value,vram:$("#vram").value,ram:$("#ram").value},"Specs saved.")};
 $("#detect").onclick=async()=>{await act("save-specs",{reset:true},"Specs detected.");specs()};
-$("#eform").onsubmit=async e=>{e.preventDefault();const r=await act("save-character",{id:editing,name:$("#ename").value,traits:read("e-")});if(r){$("#edit").close();if(who===r.id)choose(r.id)}};
-$("#run").onclick=async()=>{busy=true;drawModes();await act("generate",{character:who,prompt:$("#prompt").value,split:$("#split").checked,locked:$("#lock").checked,traits:who?read("t-"):null,mode,look:$("#look").value,camera:$("#camera").value,light:$("#light").value,aspect:$("#aspect").value,count:+$("#count").value,refs,likeness:$("#likeness").value});busy=false;drawModes()};
+$("#eform").onsubmit=async e=>{e.preventDefault();const r=await act("save-character",{id:editing,name:$("#ename").value,photo:ephoto,traits:read("e-")});if(r){$("#edit").close();if(who===r.id)choose(r.id)}};
+$("#run").onclick=async()=>{busy=true;drawModes();await act("generate",{character:who,prompt:$("#prompt").value,split:$("#split").checked,locked:$("#lock").checked,traits:who?read("t-"):null,mode,look:$("#look").value,camera:$("#camera").value,light:$("#light").value,aspect:$("#aspect").value,count:+$("#count").value,refs,photo:usesPhoto(),likeness:$("#likeness").value});busy=false;drawModes()};
 tab("studio");
 (async function loop(){try{await refresh()}catch{}setTimeout(loop,S.jobs.some(j=>["queued","running"].includes(j.status))?1000:4000)})();
 (async function loop(){await engine();setTimeout(loop,Object.values(E?.downloads||{}).some(d=>d.status==="running")?1500:6000)})();

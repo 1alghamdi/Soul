@@ -42,15 +42,24 @@ MODELS = {
                     "note": "Smaller file for RTX 50 cards with less than 12 GB.",
                     "url": KREA + "krea2_turbo_nvfp4.safetensors"},
 }
-# Editing from a picture needs this LoRA, plus the Krea2Edit extension in SwarmUI.
-EDIT = "krea2_edit"
-EDIT_LORA = {"title": "Krea 2 Identity Edit v1.2 (LoRA)", "file": "krea2_identity_edit_v1_2", "gb": None,
-             "type": "LoRA", "note": "Needed only for reference images.",
-             "url": HF + "conradlocke/krea2-identity-edit/resolve/main/krea2_identity_edit_v1_2.safetensors"}
-FILES = dict(MODELS, **{EDIT: EDIT_LORA})
-# How closely to follow the picture: (attention on the reference, pixels shown to the text encoder).
-# "balanced" is the node pack's own preset. Above about 10 the first number stops edits from happening.
-LIKENESS = {"loose": (1.0, 512), "balanced": (4.0, 768), "close": (6.0, 1024)}
+# Reference images need one of these LoRAs, plus the Krea2Edit extension in SwarmUI.
+LORA = HF + "conradlocke/krea2-identity-edit/resolve/main/"
+LORAS = {
+    "identity_v2": {"title": "Krea 2 Identity Edit V2 (LoRA)", "file": "krea2_identity_edit_v2", "v2": True,
+                    "note": "Best face likeness. Recommended for characters with a photo."},
+    "general_v2": {"title": "Krea 2 General Edit V2 (LoRA)", "file": "krea2_general_edit_v2", "v2": True,
+                   "note": "Best for changing a picture: colors, clothes, light, background."},
+    "krea2_edit": {"title": "Krea 2 Identity Edit v1.2 (LoRA)", "file": "krea2_identity_edit_v1_2", "v2": False,
+                   "note": "Older version that does both. Used when a V2 file is missing."},
+}
+for _m in LORAS.values():
+    _m.update(type="LoRA", gb=None, url=LORA + _m["file"] + ".safetensors")
+FILES = dict(MODELS, **LORAS)
+# Which LoRA to use for each kind of work, best first.
+LORA_ORDER = {"person": ("identity_v2", "krea2_edit"), "edit": ("general_v2", "krea2_edit", "identity_v2")}
+# How closely to follow the picture: (attention on the reference for v1.2, same for V2, pixels shown to the
+# text encoder). "balanced" is what the LoRA author recommends for each version.
+LIKENESS = {"loose": (1.0, 1.0, 512), "balanced": (4.0, 2.0, 768), "close": (6.0, 4.0, 1024)}
 REF_NAME = re.compile(r"(images)/([0-9a-f]{32}\.(?:png|jpg|webp))|(refs)/([0-9a-f]{32}_(\d{1,5})x(\d{1,5})\.jpg)")
 MODES = ("quality", "speed")
 ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "4:3": (4, 3), "2:3": (2, 3), "9:16": (9, 16), "16:9": (16, 9)}
@@ -232,7 +241,8 @@ def build_prompt(traits, scene, look, locked, camera, light):
         if locked:
             parts.append("Every one of these physical details must be clearly visible and exactly as written. "
                          "The scene below only changes pose, action, clothing and place.")
-    parts.append(scene)
+    if scene:
+        parts.append(scene)
     base, auto_camera, auto_light = LOOKS[look]
     if camera != "auto" and look not in DRAWN:
         cam = CAMERAS[camera][2] + CAMERA_NOTE
@@ -243,6 +253,17 @@ def build_prompt(traits, scene, look, locked, camera, light):
     if style:
         parts.append(style)
     return "\n".join(parts)
+
+
+def reference_prompt(character, scene, look, camera, light, has_scene_image):
+    """Prompt for a character that is shown by a photo. The photo carries the face, so only marks are described."""
+    marks = ", ".join(t for t in (character["traits"].get("marks"), character["traits"].get("extra")) if t)
+    keep = "Preserve the exact facial identity, hair, skin tone and body build of the person."
+    if marks:
+        keep += " Distinguishing features: %s." % marks
+    lead = ("Place the person from the second image into the first image." if has_scene_image else
+            "Show the same person from the image in a new picture.")
+    return "\n".join((lead + " " + scene, keep, build_prompt(None, "", look, False, camera, light))).strip()
 
 
 # ---------------------------------------------------------------- storage
@@ -456,11 +477,12 @@ class Swarm:
         have = {norm(f["name"]): f["name"] for f in files}
         return {k: have[norm(m["file"])] for k, m in MODELS.items() if norm(m["file"]) in have}
 
-    def edit_lora(self):
-        """Name of the installed Identity Edit LoRA, or None."""
+    def loras(self):
+        """The installed reference LoRAs as {key: name in SwarmUI}."""
         files = self.post("ListModels", {"path": "", "depth": 10, "subtype": "LoRA",
                                          "allowRemote": False}).get("files", [])
-        return next((f["name"] for f in files if norm(f["name"]) == norm(EDIT_LORA["file"])), None)
+        have = {norm(f["name"]): f["name"] for f in files}
+        return {k: have[norm(m["file"])] for k, m in LORAS.items() if norm(m["file"]) in have}
 
     def edit_method(self):
         """How this SwarmUI can use reference images: the Krea2Edit extension, its own simpler way, or None."""
@@ -485,7 +507,7 @@ def explain(err):
     text = str(err)
     if "Krea2Edit" in text and re.search(r"not exist|not found|missing", text, re.I):
         return ("ComfyUI does not have the Krea2Edit nodes yet. Close SwarmUI and start it again so it can "
-                "install them, then try again.")
+                "install them, then try again. Engine message: " + text[:300])
     if re.search(r"out of memory|OutOfMemory|allocat|paging file", text, re.I):
         return "Not enough memory for this mode. Try Speed, or lower the VRAM value in Setup. Engine message: " + text[:300]
     if isinstance(err, UserError):
@@ -556,9 +578,13 @@ class Jobs:
         body = {"images": item["count"], "prompt": item["prompt"], "model": names[key], "width": width,
                 "height": height, "seed": item["seed"], "steps": cfg["steps"], "cfgscale": 1}
         if upscale > 1:
-            body.update(refinerupscale=upscale, refinercontrolpercentage=0.3)
+            # SwarmUI skips the pass without the first method, and keeps the old size without the second.
+            body.update(refinermethod="PostApply", refinerupscalemethod="pixel-lanczos",
+                        refinerupscale=upscale, refinercontrolpercentage=0.3)
+        lora = None
         if refs:
-            body.update(self.edit_body(refs, item["likeness"]))
+            lora, extra = self.edit_body(refs, item["likeness"], item["kind"])
+            body.update(extra)
         last, got = time.time(), 0
         for msg in self.swarm.stream("GenerateText2ImageWS", body):
             if "gen_progress" in msg:
@@ -580,8 +606,9 @@ class Jobs:
                         "scene": item["scene"], "traits": item["traits"], "look": item["look"],
                         "camera": item["camera"], "light": item["light"], "mode": job["mode"],
                         "seed": item["seed"] + got,
-                        "width": int(width * upscale), "height": int(height * upscale),
-                        "refs": refs, "likeness": item["likeness"],
+                        "width": int(round(width * upscale)) // 16 * 16,
+                        "height": int(round(height * upscale)) // 16 * 16,
+                        "refs": refs, "likeness": item["likeness"], "photo": item["photo"], "lora": lora,
                         "created": int(now), "star": False})
                     # The first image also pays for loading the model, so only later ones measure speed.
                     if got or job["done"]:
@@ -595,11 +622,13 @@ class Jobs:
         if not got and not job["_cancel"]:
             raise UserError("The engine finished without an image. See the SwarmUI window for details.")
 
-    def edit_body(self, refs, likeness):
-        """SwarmUI parameters that make the picture from the reference images."""
-        lora, method = self.swarm.edit_lora(), self.swarm.edit_method()
-        if not lora:
-            raise UserError("%s is not installed yet. Download it from the Setup page." % EDIT_LORA["title"])
+    def edit_body(self, refs, likeness, kind):
+        """The LoRA key and the SwarmUI parameters that make the picture from the reference images."""
+        have, method = self.swarm.loras(), self.swarm.edit_method()
+        key = next((k for k in LORA_ORDER[kind] if k in have), None)
+        if not key:
+            raise UserError("%s is not installed yet. Download it from the Setup page."
+                            % LORAS[LORA_ORDER[kind][0]]["title"])
         if not method:
             raise UserError("SwarmUI needs the Krea2Edit extension for reference images.")
         pictures = []
@@ -607,14 +636,15 @@ class Jobs:
             self.store.reference(name)
             with open(os.path.join(DATA, *name.split("/")), "rb") as f:
                 pictures.append("data:%s;base64,%s" % (mime(name), base64.b64encode(f.read()).decode()))
-        body = {"promptimages": "\n|||\n".join(pictures), "loras": lora, "loraweights": "1"}
-        boost, grounding = LIKENESS[likeness]
+        body = {"promptimages": "\n|||\n".join(pictures), "loras": have[key], "loraweights": "1"}
+        old, new, grounding = LIKENESS[likeness]
         if method == "extension":
             # SwarmUI drops digits from parameter names, so "Krea2Edit Ref Boost" is "kreaeditrefboost".
-            body.update(kreaeditgroundingresolution=grounding, kreaeditfitmode="fit", kreaeditrefboost=boost)
+            body.update(kreaeditgroundingresolution=grounding, kreaeditfitmode="fit",
+                        kreaeditrefboost=new if LORAS[key]["v2"] else old)
         else:
             body.update(enablereferencelatents="index")
-        return body
+        return key, body
 
 
 class Downloads:
@@ -675,8 +705,7 @@ class App:
         try:
             status = self.swarm.post("GetCurrentStatus", timeout=5)
             out.update(online=True, backend=status.get("backend_status"), installed=list(self.swarm.installed()))
-            if self.swarm.edit_lora():
-                out["installed"].append(EDIT)
+            out["installed"] += self.swarm.loras()
             out["edit_method"] = self.swarm.edit_method()
         except (OSError, UserError, ValueError, http.client.HTTPException) as err:
             out["error"] = explain(err)
@@ -686,7 +715,9 @@ class App:
         name = clean_text(b.get("name"), 60)
         if not name:
             raise UserError("Give the character a name.")
-        fields = {"name": name, "traits": clean_traits(b.get("traits"))}
+        fields = {"name": name, "traits": clean_traits(b.get("traits")), "photo": b.get("photo") or None}
+        if fields["photo"]:
+            self.store.reference(fields["photo"])
         with self.store.lock:
             if b.get("id"):
                 c = self.store.character(b["id"])
@@ -708,14 +739,12 @@ class App:
             self.store.save()
         return {}
 
-    def set_cover(self, b):
-        """The cover is only the thumbnail in the list. It is never sent to the model."""
+    def set_photo(self, b):
+        """The photo that is sent with every picture of this character, so the face stays the same."""
         with self.store.lock:
-            img = self.store.image(b.get("image"))
-            c = self.store.character(img["character"])
-            c["cover"] = img["file"]
-            # Later pictures start from the seed that made this one, which keeps results closer to it.
-            c["seed"] = img["seed"]
+            c = self.store.character(b.get("id"))
+            self.store.reference(b.get("photo"))
+            c["photo"] = b["photo"]
             self.store.save()
             return c
 
@@ -744,11 +773,19 @@ class App:
         refs, likeness = b.get("refs") or [], b.get("likeness") or "balanced"
         if not isinstance(refs, list) or len(refs) > 2 or likeness not in LIKENESS:
             raise UserError("Use one or two reference images.")
+        photo = character.get("photo") if character and b.get("photo") else None
+        if photo and len(refs) > 1:
+            raise UserError("Remove one reference image to use the character's photo.")
         shapes = [self.store.reference(r) for r in refs]
         shape = shapes[0] if refs else None
+        kind = "person" if photo or len(refs) > 1 else "edit"
+        has_scene_image = bool(refs)
         if refs:
             look = "none"  # The picture sets the style. Look text would fight with it.
         dimensions(1024, aspect, shape)
+        if photo:
+            self.store.reference(photo)
+            refs = refs + [photo]  # The person always comes last.
         try:
             count = max(1, min(8, int(b.get("count", 1))))
         except (TypeError, ValueError):
@@ -765,15 +802,17 @@ class App:
         items = []
         for scene in scenes:
             seed = random.randrange(1, 2 ** 31)
-            if character and locked:
+            if character and locked and not refs:
                 used = sum(1 for i in self.store.db["images"]
                            if i["character"] == character["id"] and i["scene"] == scene
                            and (i.get("camera", "auto"), i.get("light", "auto")) == (camera, light))
                 seed = character["seed"] + used
+            prompt = (reference_prompt(character, scene, look, camera, light, has_scene_image) if photo else
+                      build_prompt(traits, scene, look, locked, camera, light))
             items.append({"count": count, "aspect": aspect, "seed": seed, "scene": scene, "traits": traits,
                           "look": look, "camera": camera, "light": light,
                           "refs": refs, "likeness": likeness if refs else None, "shape": shape,
-                          "prompt": build_prompt(traits, scene, look, locked, camera, light)})
+                          "kind": kind, "photo": bool(photo), "prompt": prompt})
         return self.jobs.add(items, mode, character["id"] if character else None, scenes[0][:80])
 
     def cancel(self, b):
@@ -791,6 +830,8 @@ class App:
         with self.store.lock:
             img = self.store.image(b.get("id"))
             for c in self.store.db["characters"]:
+                if c.get("photo") == "images/" + img["file"]:
+                    raise UserError("This is the photo of %s. Give the character another photo first." % c["name"])
                 if c.get("cover") == img["file"]:
                     c["cover"] = None
             self.store.db["images"].remove(img)
@@ -834,7 +875,7 @@ class App:
 
 GET = {"/api/state": "state", "/api/engine": "engine"}
 POST = {"/api/" + n.replace("_", "-"): n for n in (
-    "upload", "save_character", "delete_character", "set_cover", "generate", "cancel", "star", "delete_image",
+    "upload", "save_character", "delete_character", "set_photo", "generate", "cancel", "star", "delete_image",
     "save_specs", "download", "open_folder")}
 
 
