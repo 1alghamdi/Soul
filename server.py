@@ -417,6 +417,10 @@ class WebSocket:
         threading.Thread(target=drain, daemon=True).start()
 
 
+# SwarmUI's refusal when a file is newer than the engine's own list of files.
+STALE = "but the backend does not have that"
+
+
 class Swarm:
     def __init__(self, host, port):
         self.host, self.port, self.session = host, port, None
@@ -446,12 +450,16 @@ class Swarm:
             self.session = self.post("GetNewSession")["session_id"]
         return self.session
 
+    def refresh(self):
+        """Make the engine look for new model files. It waits for running pictures to finish first."""
+        self.post("TriggerRefresh", {"strong": True}, timeout=600)
+
     def stream(self, route, body, timeout=3600):
-        for attempt in (0, 1):
+        for attempt in range(3):
             ws = WebSocket(self.host, self.port, "/API/" + route, timeout)
             try:
                 ws.send(dict(body, session_id=self.ensure_session()))
-                retry = False
+                retry = refresh = False
                 while True:
                     try:
                         msg = ws.receive()
@@ -463,6 +471,9 @@ class Swarm:
                         self.session, retry = None, True
                         break
                     if msg.get("error"):
+                        if attempt < 2 and STALE in str(msg["error"]):
+                            refresh = retry = True
+                            break
                         raise UserError(str(msg["error"]))
                     if msg.get("socket_intention") == "close":
                         return
@@ -471,6 +482,10 @@ class Swarm:
                     return
             finally:
                 ws.finish()
+            if refresh:
+                if attempt:
+                    time.sleep(10.5)  # SwarmUI ignores a refresh within 10 seconds of the one before.
+                self.refresh()
 
     def fetch(self, path):
         if path.startswith("data:"):
@@ -525,6 +540,9 @@ def explain(err):
                 "install them, then try again. Engine message: " + text[:300])
     if re.search(r"out of memory|OutOfMemory|allocat|paging file", text, re.I):
         return "Not enough memory for this mode. Try Speed, or lower the VRAM value in Setup. Engine message: " + text[:300]
+    if STALE in text:
+        return ("The engine has not noticed a newly added model file yet. Wait a few seconds and try again. "
+                "If it stays, close SwarmUI and start it again. Engine message: " + text[:300])
     if isinstance(err, UserError):
         return text
     return "Something went wrong: " + text[:300]
@@ -686,6 +704,10 @@ class Downloads:
                 ok = ok or bool(msg.get("success"))
             if not ok:
                 raise UserError("The download stopped before it finished. Try again.")
+            try:
+                self.swarm.refresh()
+            except (OSError, UserError, ValueError, http.client.HTTPException):
+                pass  # The file is there. The next picture refreshes again if the engine still misses it.
             st.update(status="done", percent=1)
         except Exception as err:
             st.update(status="failed", error=explain(err))
