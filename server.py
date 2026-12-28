@@ -401,6 +401,21 @@ class WebSocket:
         except OSError:
             pass
 
+    def finish(self):
+        """Close politely. SwarmUI still sends a last message a few seconds after the picture and logs
+        errors if nobody is there, so a thread waits for it while Soul carries on."""
+        def drain():
+            try:
+                self.sock.settimeout(30)
+                self._frame(8, struct.pack(">H", 1000))
+                while self.receive() is not None:
+                    pass
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.close()
+        threading.Thread(target=drain, daemon=True).start()
+
 
 class Swarm:
     def __init__(self, host, port):
@@ -455,7 +470,7 @@ class Swarm:
                 if not retry:
                     return
             finally:
-                ws.close()
+                ws.finish()
 
     def fetch(self, path):
         if path.startswith("data:"):
