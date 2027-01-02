@@ -25,6 +25,14 @@ Give a character a photo and every picture keeps that face. No photo? Save the
 character, press Create portraits, open the best one and press Use as photo.
 Add a reference image as well to place the character inside it.
 
+GETTING WHAT YOU ASKED FOR
+One reference image can be used in two ways. Pick one under the image:
+- Change this picture: clothes, colors, background. The pose stays.
+- Same person, new picture: new pose, place or clothes. Only the person is kept.
+If the result stays too close to the picture, set Follow to The prompt more.
+Arabic prompts are translated to English on this computer. Open an image to see how
+the prompt was understood.
+
 YOUR FILES
 data\images     every image you make
 data\refs       reference images you added

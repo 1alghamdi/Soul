@@ -57,9 +57,12 @@ for _m in LORAS.values():
 FILES = dict(MODELS, **LORAS)
 # Which LoRA to use for each kind of work, best first.
 LORA_ORDER = {"person": ("identity_v2", "krea2_edit"), "edit": ("general_v2", "krea2_edit", "identity_v2")}
-# How closely to follow the picture: (attention on the reference for v1.2, same for V2, pixels shown to the
-# text encoder). "balanced" is what the LoRA author recommends for each version.
-LIKENESS = {"loose": (1.0, 1.0, 512), "balanced": (4.0, 2.0, 768), "close": (6.0, 4.0, 1024)}
+# How closely to follow the picture, for each kind of work: (attention on the reference for v1.2, same for V2,
+# pixels shown to the text encoder, most steps). Less attention, fewer pixels and fewer steps follow the text more.
+# 1.0 is neutral. Anything higher pulls the result back to the picture, so edits stay at 1.0 by default.
+LIKENESS = {"person": {"loose": (1.0, 1.0, 512, 8), "balanced": (4.0, 2.0, 768, 10), "close": (6.0, 4.0, 1024, 12)},
+            "edit": {"loose": (0.7, 0.7, 512, 8), "balanced": (1.0, 1.0, 768, 10), "close": (4.0, 4.0, 768, 12)}}
+BESIDE = "beside (right of target)"  # Frees the person from the pose and place they have in the photo.
 REF_NAME = re.compile(r"(images)/([0-9a-f]{32}\.(?:png|jpg|webp))|(refs)/([0-9a-f]{32}_(\d{1,5})x(\d{1,5})\.jpg)")
 MODES = ("quality", "speed")
 ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "4:3": (4, 3), "2:3": (2, 3), "9:16": (9, 16), "16:9": (16, 9)}
@@ -214,7 +217,8 @@ def dimensions(side, aspect, shape=None):
 
 def clean_text(value, limit):
     # < and > start special commands in SwarmUI prompts.
-    return str(value or "").replace("<", "(").replace(">", ")").strip()[:limit]
+    # ${ } marks a value to fill in inside a workflow.
+    return str(value or "").replace("<", "(").replace(">", ")").replace("${", "$ {").strip()[:limit]
 
 
 def clean_traits(raw):
@@ -235,14 +239,12 @@ def describe(traits):
 
 
 def build_prompt(traits, scene, look, locked, camera, light):
-    parts = []
+    """What the person asked for comes first: the model follows the start of a prompt best."""
+    parts = [scene] if scene else []
     if traits:
-        parts.append("One person: " + describe(traits) + ".")
+        parts.append("The person: " + describe(traits) + ".")
         if locked:
-            parts.append("Every one of these physical details must be clearly visible and exactly as written. "
-                         "The scene below only changes pose, action, clothing and place.")
-    if scene:
-        parts.append(scene)
+            parts.append("Keep these physical details as written.")
     base, auto_camera, auto_light = LOOKS[look]
     if camera != "auto" and look not in DRAWN:
         cam = CAMERAS[camera][2] + CAMERA_NOTE
@@ -255,14 +257,14 @@ def build_prompt(traits, scene, look, locked, camera, light):
     return "\n".join(parts)
 
 
-def reference_prompt(character, scene, look, camera, light, has_scene_image):
-    """Prompt for a character that is shown by a photo. The photo carries the face, so only marks are described."""
-    marks = ", ".join(t for t in (character["traits"].get("marks"), character["traits"].get("extra")) if t)
-    keep = "Preserve the exact facial identity, hair, skin tone and body build of the person."
-    if marks:
-        keep += " Distinguishing features: %s." % marks
+def reference_prompt(marks, scene, look, camera, light, has_scene_image):
+    """Prompt for a person shown by a photo. The photo carries the face, so only marks are described."""
     lead = ("Place the person from the second image into the first image." if has_scene_image else
-            "Show the same person from the image in a new picture.")
+            "A new picture of the same person.")
+    keep = ("Preserve the exact facial identity. The pose, clothes, expression and place follow this text, "
+            "not the photo of the person.")
+    if marks:
+        keep += " Distinguishing features: %s." % ", ".join(marks)
     return "\n".join((lead + " " + scene, keep, build_prompt(None, "", look, False, camera, light))).strip()
 
 
@@ -421,9 +423,19 @@ class WebSocket:
 STALE = "but the backend does not have that"
 
 
+ARABIC = re.compile("[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]")
+# Written as a full chat turn, because the text model otherwise starts with Krea's own "describe the image" role.
+TRANSLATE = ("<|im_start|>system\nYou translate image requests from Arabic, often Saudi or Gulf dialect, into clear, "
+             "literal English for an image model. Keep every detail, number, color, position and negation. Keep "
+             "commands as commands: a request to change something stays a request to change it. Add nothing and "
+             "explain nothing. Keep words inside quotation marks unchanged. Answer with the English text only."
+             "<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n")
+
+
 class Swarm:
     def __init__(self, host, port):
         self.host, self.port, self.session = host, port, None
+        self.english = {}  # Translations made since Soul started.
         self.method = (None, None)  # (session it was read in, result of edit_method)
 
     def post(self, route, body=None, timeout=15):
@@ -486,6 +498,59 @@ class Swarm:
                 if attempt:
                     time.sleep(10.5)  # SwarmUI ignores a refresh within 10 seconds of the one before.
                 self.refresh()
+
+    def direct(self, method, path, body=None, timeout=30):
+        """Talk to the ComfyUI behind SwarmUI."""
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            conn.request(method, "/ComfyBackendDirect/" + path, json.dumps(body) if body is not None else None,
+                         {"Content-Type": "application/json"} if body is not None else {})
+            res = conn.getresponse()
+            raw = res.read().decode("utf-8")
+            if res.status != 200:
+                raise UserError("The engine refused a request (%d): %s" % (res.status, raw[:300]))
+            return json.loads(raw)
+        finally:
+            conn.close()
+
+    def node_inputs(self, node):
+        """Names of the inputs a ComfyUI node has, or None when the node is missing."""
+        info = self.direct("GET", "object_info", timeout=60).get(node)
+        if info is None:
+            return None
+        return {k for group in info.get("input", {}).values() for k in group}
+
+    def workflow(self, body):
+        """The ComfyUI workflow SwarmUI would run for these settings."""
+        return json.loads(self.post("ComfyGetGeneratedWorkflow", {k: v for k, v in body.items() if k != "images"},
+                                    timeout=60)["workflow"])
+
+    def translate(self, text, body, stopped):
+        """English version of a text, written by the text model Krea 2 already uses. Nothing leaves the computer."""
+        if text in self.english:
+            return self.english[text]
+        if self.node_inputs("TextGenerate") is None:
+            raise UserError("This ComfyUI has no text generation node.")
+        loader = next((n for n in self.workflow(body).values() if n["class_type"].startswith("CLIPLoader")), None)
+        if not loader:
+            raise UserError("The text model was not found.")
+        flow = {"1": loader,
+                "2": {"class_type": "TextGenerate", "inputs": {
+                    "clip": ["1", 0], "prompt": TRANSLATE % text, "max_length": 600, "sampling_mode": "off"}},
+                "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}}}
+        pid = self.direct("POST", "prompt", {"prompt": flow})["prompt_id"]
+        end = time.time() + 240
+        while time.time() < end and not stopped():
+            done = self.direct("GET", "history/" + pid).get(pid)
+            if done:
+                out = " ".join("".join(done.get("outputs", {}).get("3", {}).get("text", [])).split())
+                # Words in quotes are meant to be written in the picture, so they may stay Arabic.
+                if not out or ARABIC.search(re.sub(r'["\u201c\u00ab].*?["\u201d\u00bb]', "", out)):
+                    raise UserError("The translation came back empty or unfinished.")
+                self.english[text] = clean_text(out, 4000)
+                return self.english[text]
+            time.sleep(0.4)
+        raise UserError("The translation took too long.")
 
     def fetch(self, path):
         if path.startswith("data:"):
@@ -608,8 +673,13 @@ class Jobs:
         side = 1024 if len(refs) > 1 else cfg["side"]
         upscale = 1 if refs else cfg["upscale"]
         width, height = dimensions(side, item["aspect"], item["shape"])
-        body = {"images": item["count"], "prompt": item["prompt"], "model": names[key], "width": width,
-                "height": height, "seed": item["seed"], "steps": cfg["steps"], "cfgscale": 1}
+        steps = min(cfg["steps"], LIKENESS[item["kind"]][item["likeness"]][3]) if refs else cfg["steps"]
+        body = {"images": item["count"], "prompt": "a photo", "model": names[key], "width": width,
+                "height": height, "seed": item["seed"], "steps": steps, "cfgscale": 1}
+        prompt, english, failed = self.words(job, item, dict(body))
+        if job["_cancel"]:
+            return
+        body["prompt"] = prompt
         if upscale > 1:
             # SwarmUI skips the pass without the first method, and keeps the old size without the second.
             body.update(refinermethod="PostApply", refinerupscalemethod="pixel-lanczos",
@@ -619,7 +689,7 @@ class Jobs:
             lora, extra = self.edit_body(refs, item["likeness"], item["kind"])
             body.update(extra)
         last, got = time.time(), 0
-        for msg in self.swarm.stream("GenerateText2ImageWS", body):
+        for msg in self.pictures(job, body, item, lora):
             if "gen_progress" in msg:
                 p = msg["gen_progress"]
                 job["progress"] = round(float(p.get("overall_percent") or 0), 3)
@@ -642,6 +712,7 @@ class Jobs:
                         "width": int(round(width * upscale)) // 16 * 16,
                         "height": int(round(height * upscale)) // 16 * 16,
                         "refs": refs, "likeness": item["likeness"], "photo": item["photo"], "lora": lora,
+                        "task": item["kind"] if refs else None, "english": english, "untranslated": failed,
                         "created": int(now), "star": False})
                     # The first image also pays for loading the model, so only later ones measure speed.
                     if got or job["done"]:
@@ -654,6 +725,57 @@ class Jobs:
                 job["progress"] = 0
         if not got and not job["_cancel"]:
             raise UserError("The engine finished without an image. See the SwarmUI window for details.")
+
+    def words(self, job, item, body):
+        """The prompt in English, the translated request if there was one, and whether translating failed."""
+        source = [item["scene"], *item["marks"], *(item["traits"] or {}).values()]
+        try:
+            english = {t: self.swarm.translate(t, body, lambda: job["_cancel"]) for t in source if ARABIC.search(t)}
+            failed = False
+        except (OSError, UserError, ValueError, KeyError, http.client.HTTPException) as err:
+            # The model knows some Arabic, so the request still goes out as written and the picture says so.
+            if not job["_cancel"]:
+                print("Translation failed: %s" % err)
+            english, failed = {}, True
+        turn = lambda t: english.get(t, t)
+        traits = {k: turn(v) for k, v in item["traits"].items()} if item["traits"] else None
+        return item["build"](turn(item["scene"]), traits, [turn(m) for m in item["marks"]]), \
+            english.get(item["scene"]), failed
+
+    def pictures(self, job, body, item, lora):
+        """Run the request. With the Krea2Edit nodes the workflow is completed first: the SwarmUI extension
+        leaves out where the person is placed, which ties them to the pose in their photo."""
+        known = None
+        if "kreaeditfitmode" in body:
+            known = self.swarm.node_inputs("Krea2EditModelPatch")
+        if not known or not known & {"ref_position", "target_latent"}:
+            yield from self.swarm.stream("GenerateText2ImageWS", body)
+            return
+        for n in range(body["images"]):  # A finished workflow has a fixed seed, so each image needs its own.
+            if job["_cancel"]:
+                return
+            one = dict(body, images=1, seed=body["seed"] + n)
+            flow = self.swarm.workflow(one)
+            self.complete(flow, known, item["kind"] == "person" and LORAS[lora]["v2"])
+            text = json.dumps(flow)
+            if "${" not in text:  # Otherwise this SwarmUI fills the pictures in later, so leave it alone.
+                one = {k: one[k] for k in ("images", "model", "width", "height", "seed", "steps", "loras", "loraweights")}
+                one.update(prompt=item["scene"], comfyworkflowraw=text)
+            else:
+                print("SwarmUI's own ComfyUI nodes are missing, so the pose in the photo may be copied.")
+            yield from self.swarm.stream("GenerateText2ImageWS", one)
+
+    @staticmethod
+    def complete(flow, known, free):
+        sampler = next((n for n in flow.values() if "KSampler" in n["class_type"]), None)
+        for node in flow.values():
+            if node["class_type"] != "Krea2EditModelPatch":
+                continue
+            if "target_latent" in known and sampler:
+                # Prepares the picture before drawing starts, which is faster on cards with little memory.
+                node["inputs"].setdefault("target_latent", sampler["inputs"]["latent_image"])
+            if "ref_position" in known and free:
+                node["inputs"]["ref_position"] = BESIDE
 
     def edit_body(self, refs, likeness, kind):
         """The LoRA key and the SwarmUI parameters that make the picture from the reference images."""
@@ -670,7 +792,7 @@ class Jobs:
             with open(os.path.join(DATA, *name.split("/")), "rb") as f:
                 pictures.append("data:%s;base64,%s" % (mime(name), base64.b64encode(f.read()).decode()))
         body = {"promptimages": "\n|||\n".join(pictures), "loras": have[key], "loraweights": "1"}
-        old, new, grounding = LIKENESS[likeness]
+        old, new, grounding, _ = LIKENESS[kind][likeness]
         if method == "extension":
             # SwarmUI drops digits from parameter names, so "Krea2Edit Ref Boost" is "kreaeditrefboost".
             body.update(kreaeditgroundingresolution=grounding, kreaeditfitmode="fit",
@@ -808,16 +930,18 @@ class App:
         if camera not in ("auto", *CAMERAS) or light not in ("auto", *LIGHTS):
             raise UserError("Unknown camera or light.")
         refs, likeness = b.get("refs") or [], b.get("likeness") or "balanced"
-        if not isinstance(refs, list) or len(refs) > 2 or likeness not in LIKENESS:
+        if not isinstance(refs, list) or len(refs) > 2 or likeness not in LIKENESS["edit"]:
             raise UserError("Use one or two reference images.")
         photo = character.get("photo") if character and b.get("photo") else None
         if photo and len(refs) > 1:
             raise UserError("Remove one reference image to use the character's photo.")
         shapes = [self.store.reference(r) for r in refs]
         shape = shapes[0] if refs else None
-        kind = "person" if photo or len(refs) > 1 else "edit"
-        has_scene_image = bool(refs)
-        if refs:
+        # One picture can be changed in place, or show a person who should appear in a new picture.
+        fresh = len(refs) == 1 and not photo and b.get("task") == "person"
+        kind = "person" if photo or len(refs) > 1 or fresh else "edit"
+        has_scene_image = bool(refs) and not fresh
+        if has_scene_image:
             look = "none"  # The picture sets the style. Look text would fight with it.
         dimensions(1024, aspect, shape)
         if photo:
@@ -836,6 +960,7 @@ class App:
         traits = None
         if character and not refs:  # A reference already shows the person.
             traits = character["traits"] if locked else clean_traits(b.get("traits") or character["traits"])
+        marks = [t for t in (character["traits"].get(k) for k in ("marks", "extra")) if t] if photo else []
         items = []
         for scene in scenes:
             seed = random.randrange(1, 2 ** 31)
@@ -844,12 +969,16 @@ class App:
                            if i["character"] == character["id"] and i["scene"] == scene
                            and (i.get("camera", "auto"), i.get("light", "auto")) == (camera, light))
                 seed = character["seed"] + used
-            prompt = (reference_prompt(character, scene, look, camera, light, has_scene_image) if photo else
-                      build_prompt(traits, scene, look, locked, camera, light))
+            if kind == "person":
+                def build(text, _, marks):
+                    return reference_prompt(marks, text, look, camera, light, has_scene_image)
+            else:
+                def build(text, details, _):
+                    return build_prompt(details, text, look, locked, camera, light)
             items.append({"count": count, "aspect": aspect, "seed": seed, "scene": scene, "traits": traits,
                           "look": look, "camera": camera, "light": light,
                           "refs": refs, "likeness": likeness if refs else None, "shape": shape,
-                          "kind": kind, "photo": bool(photo), "prompt": prompt})
+                          "kind": kind, "photo": bool(photo), "marks": marks, "build": build})
         return self.jobs.add(items, mode, character["id"] if character else None, scenes[0][:80])
 
     def cancel(self, b):
